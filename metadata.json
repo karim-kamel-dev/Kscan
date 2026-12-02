@@ -1,0 +1,6 @@
+{
+  "name": "MeshCraft 3D",
+  "description": "Free offline-first mobile 3D scanner for rooms, objects, and faces with metric mesh reconstruction and GLB, OBJ, PLY, and STL export.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -1,0 +1,38 @@
+<resources>
+    <string name="app_name">MeshCraft 3D</string>
+
+    <!-- Navigation Tabs -->
+    <string name="tab_room_label">Room</string>
+    <string name="tab_room_ar">غرفة</string>
+    <string name="tab_object_label">Object</string>
+    <string name="tab_object_ar">جسم</string>
+    <string name="tab_face_label">Face</string>
+    <string name="tab_face_ar">وش</string>
+    <string name="tab_viewer_label">Viewer</string>
+    <string name="tab_viewer_ar">عارض</string>
+
+    <!-- Capture & Quality Controls -->
+    <string name="mode_photo">Photo</string>
+    <string name="mode_hybrid">Hybrid Video+Photo</string>
+    <string name="capture_frame">Capture Frame</string>
+    <string name="capture_burst">Hybrid Burst</string>
+    <string name="specular_cleanup">Specular Cleanup</string>
+    <string name="lock_dome">Lock Scan Dome</string>
+    <string name="unlock_dome">Unlock Dome</string>
+    <string name="gallery_import">Scan Gallery Photos</string>
+    <string name="camera_permission_title">Camera Access for 3D Scanning</string>
+    <string name="camera_permission_rationale">Enable the camera for live AR coverage, object dome tracking, and facial landmark capture—or use offline Sensor/Gallery mode anytime.</string>
+    <string name="grant_camera">Enable Camera</string>
+    <string name="use_offline_studio">Offline Sensor / Gallery</string>
+
+    <!-- Viewer & Reconstruction -->
+    <string name="build_3d_room">Build 3D Room</string>
+    <string name="cancel_build">Cancel Build</string>
+    <string name="export_glb">Export GLB</string>
+    <string name="export_obj">Export OBJ</string>
+    <string name="export_ply">Export PLY</string>
+    <string name="export_stl">Export STL</string>
+    <string name="share_export">Share File</string>
+    <string name="sculpt_preview">Sculpt Preview</string>
+    <string name="debug_console">Debug Console</string>
+</resources>
