@@ -209,8 +209,8 @@ fun Viewport3D(
                                 blue = dNorm.coerceIn(0.2f, 1f)
                             )
                         }
-                        ViewportRenderMode.AI_ENHANCED -> {
-                            // Global-illumination + warm/cool studio bounce approximation
+                        ViewportRenderMode.STUDIO -> {
+                            // Two-light studio shading with sky bounce and specular rim
                             val skyBounce = max(0f, nVec.y) * 0.16f
                             val spec = max(0f, nVec.dot(lightDir)).toDouble().pow(10.0).toFloat() * 0.28f
                             Color(

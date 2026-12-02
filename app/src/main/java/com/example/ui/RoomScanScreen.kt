@@ -1,7 +1,6 @@
 package com.example.ui
 
 import androidx.compose.foundation.Canvas
-import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -14,10 +13,11 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Camera
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.FiberManualRecord
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Terminal
@@ -46,22 +46,29 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.capture.PoseTracker
+import com.example.model.ArTrackingStatus
 import com.example.model.CameraPose
 import com.example.model.CaptureMode
-import com.example.model.ScanType
-import com.example.ui.components.CameraScannerView
+import com.example.ui.components.ArCoreCameraView
+import com.example.ui.components.ArCoreCapturedSample
 import com.example.viewmodel.ScannerUiState
 
 @Composable
 fun RoomScanScreen(
     uiState: ScannerUiState,
     pose: CameraPose,
+    poseTracker: PoseTracker,
+    trackingStatus: ArTrackingStatus,
+    trackingDetail: String,
+    pointCloudCount: Int,
+    lowRamMode: Boolean,
     onLumaFrame: (ByteArray, Int, Int, Int) -> Unit,
-    onCapturePhoto: (android.graphics.Bitmap?) -> Unit,
-    onToggleHybridBurst: () -> Unit,
+    onArCoreCapture: (ArCoreCapturedSample) -> Unit,
+    onCaptureRejected: (String) -> Unit,
+    onToggleHybridBurst: (() -> Unit) -> Unit,
     onSetCaptureMode: (CaptureMode) -> Unit,
     onToggleSpecular: () -> Unit,
-    onGuidedSweep: () -> Unit,
     onResetSession: () -> Unit,
     onOpenViewer: () -> Unit,
     onOpenDebugConsole: () -> Unit,
@@ -70,22 +77,24 @@ fun RoomScanScreen(
     val session = uiState.activeSession
     val mode = session?.captureMode ?: CaptureMode.PHOTO
     val gridCounts = session?.multiViewGridCounts ?: emptyMap()
-    var cameraCaptureFn by remember { mutableStateOf<(() -> Unit)?>(null) }
+    var arCaptureFn by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val isTracking = trackingStatus == ArTrackingStatus.TRACKING
 
     Box(modifier = modifier.fillMaxSize()) {
-        CameraScannerView(
-            useFrontCamera = false,
-            pose = pose,
+        ArCoreCameraView(
+            poseTracker = poseTracker,
+            lowRamMode = lowRamMode,
             modifier = Modifier.fillMaxSize(),
             onLumaFrame = onLumaFrame,
-            onImageCaptureReady = { trigger -> cameraCaptureFn = trigger },
-            onBitmapCaptured = { bmp -> onCapturePhoto(bmp) }
+            onCaptureReady = { trigger -> arCaptureFn = trigger },
+            onArCoreCapture = onArCoreCapture,
+            onCaptureRejected = onCaptureRejected
         ) {
             // Transparent AR Passthrough Multi-View Coverage Grid (6 cols x 4 rows)
             Canvas(
                 modifier = Modifier
                     .fillMaxSize()
-                    .padding(horizontal = 14.dp, vertical = 128.dp)
+                    .padding(horizontal = 14.dp, vertical = 140.dp)
             ) {
                 val cols = 6
                 val rows = 4
@@ -101,8 +110,8 @@ fun RoomScanScreen(
                         val cellSize = Size(cellW - pad * 2f, cellH - pad * 2f)
 
                         val fillColor = when {
-                            views >= 2 -> Color(0xFF34D399).copy(alpha = 0.28f) // Green: 2+ distinct viewpoints
-                            views == 1 -> Color(0xFFF59E0B).copy(alpha = 0.20f) // Amber: 1 viewpoint
+                            views >= 2 -> Color(0xFF34D399).copy(alpha = 0.28f)
+                            views == 1 -> Color(0xFFF59E0B).copy(alpha = 0.20f)
                             else -> Color.Transparent
                         }
                         val strokeColor = when {
@@ -145,14 +154,14 @@ fun RoomScanScreen(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Room · غرفة",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = "Pose ${pose.yawDeg.toInt()}° / ${pose.pitchDeg.toInt()}° · ${session?.frames?.size ?: 0} keyframes",
+                            text = "Depth source: ${uiState.depthSourceLabel} (${uiState.midasAccelerator})",
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -177,6 +186,42 @@ fun RoomScanScreen(
                             Icon(Icons.Default.Terminal, contentDescription = "Debug console")
                         }
                     }
+                }
+            }
+
+            // ARCore Tracking State Indicator Pill
+            Surface(
+                color = if (isTracking) Color(0xCC0D241C) else Color(0xCC2B1618),
+                shape = MaterialTheme.shapes.small,
+                modifier = Modifier.testTag("arcore_tracking_indicator")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 12.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.weight(1f)) {
+                        Icon(
+                            imageVector = if (isTracking) Icons.Default.GpsFixed else Icons.Default.GpsOff,
+                            contentDescription = trackingStatus.label,
+                            tint = if (isTracking) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                            modifier = Modifier.size(16.dp)
+                        )
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            text = if (isTracking) "${trackingStatus.label} · ${pose.yawDeg.toInt()}°/${pose.pitchDeg.toInt()}°"
+                            else trackingDetail,
+                            style = MaterialTheme.typography.labelMedium,
+                            color = if (isTracking) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                        )
+                    }
+                    Text(
+                        text = "${session?.frames?.size ?: 0} kf · ${pointCloudCount} pts",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
@@ -278,25 +323,27 @@ fun RoomScanScreen(
                 ) {
                     if (mode == CaptureMode.PHOTO) {
                         Button(
-                            onClick = { cameraCaptureFn?.invoke() ?: onCapturePhoto(null) },
+                            onClick = { arCaptureFn?.invoke() },
+                            enabled = isTracking,
                             modifier = Modifier
-                                .weight(1.3f)
+                                .weight(1.6f)
                                 .height(48.dp)
                                 .testTag("room_capture_button")
                         ) {
                             Icon(Icons.Default.Camera, contentDescription = null)
                             Spacer(Modifier.width(6.dp))
-                            Text("Capture")
+                            Text(if (isTracking) "Capture" else "Tracking Paused")
                         }
                     } else {
                         Button(
-                            onClick = onToggleHybridBurst,
+                            onClick = { onToggleHybridBurst { arCaptureFn?.invoke() } },
+                            enabled = isTracking || uiState.isHybridStreaming,
                             colors = ButtonDefaults.buttonColors(
                                 containerColor = if (uiState.isHybridStreaming) MaterialTheme.colorScheme.error
                                 else MaterialTheme.colorScheme.primary
                             ),
                             modifier = Modifier
-                                .weight(1.3f)
+                                .weight(1.6f)
                                 .height(48.dp)
                                 .testTag("room_hybrid_burst_button")
                         ) {
@@ -305,29 +352,20 @@ fun RoomScanScreen(
                                 contentDescription = null
                             )
                             Spacer(Modifier.width(6.dp))
-                            Text(if (uiState.isHybridStreaming) "Stop Hybrid" else "Hybrid Sweep")
+                            Text(if (uiState.isHybridStreaming) "Stop Hybrid" else if (isTracking) "Hybrid Sweep" else "Tracking Paused")
                         }
-                    }
-
-                    FilledTonalButton(
-                        onClick = onGuidedSweep,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("room_auto_sweep_button")
-                    ) {
-                        Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(4.dp))
-                        Text("Quick 10×", maxLines = 1)
                     }
 
                     FilledTonalButton(
                         onClick = onOpenViewer,
                         modifier = Modifier
+                            .weight(1f)
                             .height(48.dp)
                             .testTag("room_to_viewer_button")
                     ) {
-                        Icon(Icons.Default.ViewInAr, contentDescription = "Open Viewer & Build 3D Room")
+                        Icon(Icons.Default.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(Modifier.width(6.dp))
+                        Text("Viewer")
                     }
                 }
             }

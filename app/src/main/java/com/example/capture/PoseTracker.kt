@@ -1,128 +1,163 @@
 package com.example.capture
 
-import android.content.Context
-import android.hardware.Sensor
-import android.hardware.SensorEvent
-import android.hardware.SensorEventListener
-import android.hardware.SensorManager
+import com.example.model.ArCorePointSample
+import com.example.model.ArTrackingStatus
+import com.example.model.CameraIntrinsics
 import com.example.model.CameraPose
 import com.example.model.Vec3
+import com.google.ar.core.Frame
+import com.google.ar.core.Plane
+import com.google.ar.core.Pose
+import com.google.ar.core.Session
+import com.google.ar.core.TrackingFailureReason
+import com.google.ar.core.TrackingState
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlin.math.cos
-import kotlin.math.sin
+import kotlin.math.asin
+import kotlin.math.atan2
 
 /**
- * Tracks live 6-DoF-assisted device orientation & incremental motion using Android SensorManager
- * (TYPE_ROTATION_VECTOR + TYPE_LINEAR_ACCELERATION) for AR grid coverage and scan dome locking.
+ * Tracks real 6-DoF device poses and sparse 3D feature points/planes strictly via ARCore.
+ * Accelerometer double-integration has been completely removed.
+ * Capture is automatically paused whenever ARCore trackingState != TrackingState.TRACKING.
  */
-class PoseTracker(context: Context) : SensorEventListener {
-
-    private val sensorManager = context.getSystemService(Context.SENSOR_SERVICE) as? SensorManager
-    private val rotationSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_ROTATION_VECTOR)
-        ?: sensorManager?.getDefaultSensor(Sensor.TYPE_GAME_ROTATION_VECTOR)
-    private val accelSensor = sensorManager?.getDefaultSensor(Sensor.TYPE_LINEAR_ACCELERATION)
+class PoseTracker {
 
     private val _pose = MutableStateFlow(CameraPose())
     val pose: StateFlow<CameraPose> = _pose.asStateFlow()
 
-    private val _sensorsAvailable = MutableStateFlow(rotationSensor != null)
-    val sensorsAvailable: StateFlow<Boolean> = _sensorsAvailable.asStateFlow()
+    private val _trackingStatus = MutableStateFlow(ArTrackingStatus.INITIALIZING)
+    val trackingStatus: StateFlow<ArTrackingStatus> = _trackingStatus.asStateFlow()
 
-    private val rotationMatrix = FloatArray(9)
-    private val orientationAngles = FloatArray(3)
+    private val _trackingDetail = MutableStateFlow("Waiting for ARCore tracking…")
+    val trackingDetail: StateFlow<String> = _trackingDetail.asStateFlow()
 
-    private var velocity = Vec3(0f, 0f, 0f)
-    private var position = Vec3(0f, 1.4f, 0f)
-    private var lastAccelNs = 0L
-    private var yawOffsetDeg = 0f
-    private var hasInitialYaw = false
+    private val _lastPointCloudCount = MutableStateFlow(0)
+    val lastPointCloudCount: StateFlow<Int> = _lastPointCloudCount.asStateFlow()
 
-    fun start() {
-        rotationSensor?.let {
-            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
-        accelSensor?.let {
-            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_GAME)
-        }
+    fun setUnavailable(reason: String) {
+        _trackingStatus.value = ArTrackingStatus.UNAVAILABLE
+        _trackingDetail.value = reason
+        _pose.value = _pose.value.copy(isArCoreTracked = false)
     }
 
-    fun stop() {
-        sensorManager?.unregisterListener(this)
-    }
-
-    fun recenterOrigin() {
-        yawOffsetDeg += _pose.value.yawDeg
-        position = Vec3(0f, 1.4f, 0f)
-        velocity = Vec3(0f, 0f, 0f)
-        _pose.value = _pose.value.copy(position = position, yawDeg = 0f)
+    fun updateFromArCoreFrame(session: Session, frame: Frame) {
+        val camera = frame.camera
+        when (camera.trackingState) {
+            TrackingState.TRACKING -> {
+                _trackingStatus.value = ArTrackingStatus.TRACKING
+                _trackingDetail.value = "ARCore 6-DoF active"
+                _pose.value = arPoseToCameraPose(camera.displayOrientedPose, frame.timestamp / 1_000_000L)
+            }
+            TrackingState.PAUSED -> {
+                val reason = when (camera.trackingFailureReason) {
+                    TrackingFailureReason.INSUFFICIENT_LIGHT -> "Insufficient light — move to brighter area"
+                    TrackingFailureReason.EXCESSIVE_MOTION -> "Excessive motion — slow down"
+                    TrackingFailureReason.INSUFFICIENT_FEATURES -> "Low texture — aim at textured floor/corners"
+                    TrackingFailureReason.CAMERA_UNAVAILABLE -> "Camera busy or unavailable"
+                    else -> "Tracking paused — hold steady"
+                }
+                _trackingStatus.value = ArTrackingStatus.PAUSED_LOST
+                _trackingDetail.value = reason
+                _pose.value = _pose.value.copy(isArCoreTracked = false)
+            }
+            TrackingState.STOPPED -> {
+                _trackingStatus.value = ArTrackingStatus.PAUSED_LOST
+                _trackingDetail.value = "Tracking stopped — capture paused"
+                _pose.value = _pose.value.copy(isArCoreTracked = false)
+            }
+        }
     }
 
     /**
-     * Allows manual orbit/sweep adjustment in Sensorless/Emulator testing or fine calibration.
+     * Collects synchronized ARCore PointCloud 3D feature points (always releasing PointCloud)
+     * plus vertices sampled from currently tracked ARCore Planes for scale/shift depth calibration.
      */
-    fun nudgePose(deltaYawDeg: Float, deltaPitchDeg: Float, forwardStepMeters: Float = 0f) {
-        val current = _pose.value
-        val newYaw = (current.yawDeg + deltaYawDeg + 360f) % 360f
-        val newPitch = (current.pitchDeg + deltaPitchDeg).coerceIn(-75f, 75f)
-        val yawRad = Math.toRadians(newYaw.toDouble()).toFloat()
-        val nextPos = Vec3(
-            (current.position.x + sin(yawRad) * forwardStepMeters).coerceIn(-6f, 6f),
-            current.position.y,
-            (current.position.z - cos(yawRad) * forwardStepMeters).coerceIn(-6f, 6f)
-        )
-        position = nextPos
-        _pose.value = current.copy(
-            position = nextPos,
-            yawDeg = newYaw,
-            pitchDeg = newPitch,
-            timestampMs = System.currentTimeMillis()
-        )
-    }
+    fun extractArCoreFeaturePoints(session: Session, frame: Frame): List<ArCorePointSample> {
+        if (frame.camera.trackingState != TrackingState.TRACKING) {
+            _lastPointCloudCount.value = 0
+            return emptyList()
+        }
+        val samples = ArrayList<ArCorePointSample>(256)
 
-    override fun onSensorChanged(event: SensorEvent) {
-        when (event.sensor.type) {
-            Sensor.TYPE_ROTATION_VECTOR, Sensor.TYPE_GAME_ROTATION_VECTOR -> {
-                SensorManager.getRotationMatrixFromVector(rotationMatrix, event.values)
-                SensorManager.getOrientation(rotationMatrix, orientationAngles)
-                val rawYaw = Math.toDegrees(orientationAngles[0].toDouble()).toFloat()
-                if (!hasInitialYaw) {
-                    yawOffsetDeg = rawYaw
-                    hasInitialYaw = true
+        val pointCloud = frame.acquirePointCloud()
+        try {
+            val buf = pointCloud.points
+            buf.rewind()
+            while (buf.remaining() >= 4) {
+                val x = buf.get()
+                val y = buf.get()
+                val z = buf.get()
+                val conf = buf.get()
+                if (conf > 0.15f && x.isFinite() && y.isFinite() && z.isFinite()) {
+                    samples.add(ArCorePointSample(x, y, z, conf))
                 }
-                val yaw = ((rawYaw - yawOffsetDeg) + 360f) % 360f
-                val pitch = Math.toDegrees(orientationAngles[1].toDouble()).toFloat().coerceIn(-85f, 85f)
-                val roll = Math.toDegrees(orientationAngles[2].toDouble()).toFloat().coerceIn(-85f, 85f)
-                _pose.value = _pose.value.copy(
-                    position = position,
-                    yawDeg = yaw,
-                    pitchDeg = pitch,
-                    rollDeg = roll,
-                    timestampMs = System.currentTimeMillis()
-                )
             }
-            Sensor.TYPE_LINEAR_ACCELERATION -> {
-                if (lastAccelNs != 0L) {
-                    val dt = ((event.timestamp - lastAccelNs) * 1e-9f).coerceIn(0f, 0.08f)
-                    val ax = if (kotlin.math.abs(event.values[0]) > 0.15f) event.values[0] else 0f
-                    val az = if (kotlin.math.abs(event.values[2]) > 0.15f) event.values[2] else 0f
-                    // Damped dead-reckoning for small local translation steps
-                    velocity = Vec3(
-                        (velocity.x + ax * dt) * 0.88f,
-                        0f,
-                        (velocity.z + az * dt) * 0.88f
-                    )
-                    position = Vec3(
-                        (position.x + velocity.x * dt).coerceIn(-6f, 6f),
-                        position.y,
-                        (position.z + velocity.z * dt).coerceIn(-6f, 6f)
-                    )
-                }
-                lastAccelNs = event.timestamp
+        } finally {
+            pointCloud.release()
+        }
+
+        // Supplement with tracked ARCore plane boundary & center points for smooth walls/floors
+        val planes = session.getAllTrackables(Plane::class.java)
+        for (plane in planes) {
+            if (plane.trackingState != TrackingState.TRACKING) continue
+            val center = plane.centerPose
+            samples.add(ArCorePointSample(center.tx(), center.ty(), center.tz(), 0.92f))
+            val poly = plane.polygon
+            poly.rewind()
+            while (poly.remaining() >= 2) {
+                val lx = poly.get()
+                val lz = poly.get()
+                val worldPt = center.transformPoint(floatArrayOf(lx, 0f, lz))
+                samples.add(ArCorePointSample(worldPt[0], worldPt[1], worldPt[2], 0.85f))
             }
         }
+
+        _lastPointCloudCount.value = samples.size
+        return samples
     }
 
-    override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) = Unit
+    fun extractScaledIntrinsics(frame: Frame, targetWidth: Int, targetHeight: Int): CameraIntrinsics {
+        val intr = frame.camera.imageIntrinsics
+        val dims = intr.imageDimensions
+        val focal = intr.focalLength
+        val principal = intr.principalPoint
+        val sx = targetWidth.toFloat() / dims[0].coerceAtLeast(1)
+        val sy = targetHeight.toFloat() / dims[1].coerceAtLeast(1)
+        return CameraIntrinsics(
+            width = targetWidth,
+            height = targetHeight,
+            fx = focal[0] * sx,
+            fy = focal[1] * sy,
+            cx = principal[0] * sx,
+            cy = principal[1] * sy
+        )
+    }
+
+    private fun arPoseToCameraPose(arPose: Pose, timestampMs: Long): CameraPose {
+        val qx = arPose.qx()
+        val qy = arPose.qy()
+        val qz = arPose.qz()
+        val qw = arPose.qw()
+
+        // Derive Euler angles for UI telemetry and AR coverage grid indexing
+        val sinP = (2f * (qw * qx - qy * qz)).coerceIn(-1f, 1f)
+        val pitchRad = asin(sinP)
+        val yawRad = atan2(2f * (qw * qy + qx * qz), 1f - 2f * (qx * qx + qy * qy))
+        val rollRad = atan2(2f * (qw * qz + qx * qy), 1f - 2f * (qx * qx + qz * qz))
+
+        return CameraPose(
+            position = Vec3(arPose.tx(), arPose.ty(), arPose.tz()),
+            qx = qx,
+            qy = qy,
+            qz = qz,
+            qw = qw,
+            yawDeg = ((Math.toDegrees(yawRad.toDouble()).toFloat()) + 360f) % 360f,
+            pitchDeg = Math.toDegrees(pitchRad.toDouble()).toFloat(),
+            rollDeg = Math.toDegrees(rollRad.toDouble()).toFloat(),
+            isArCoreTracked = true,
+            timestampMs = timestampMs
+        )
+    }
 }

@@ -22,6 +22,7 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Terminal
+import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilledTonalButton
@@ -48,9 +49,9 @@ import com.example.viewmodel.ScannerUiState
 /**
  * Viewer (`عارض`) Tab:
  * - Load auto-saved capture sessions from disk
- * - Trigger "Build 3D Room" with 6-stage progress bar, cancellation, & low-RAM indicator
- * - Inspect 3D mesh (Shaded, Wireframe, Sculpt Clay + Poke Brush, Depth, AI Studio shading)
- * - Verify dimensions, Floor Y=0 alignment, normal consistency, and export to GLB, OBJ, PLY, STL
+ * - Trigger "Build 3D Room" with 6-stage progress bar, Cancel Build, & low-RAM fallback
+ * - Show explicit Depth Source & post-build Quality Chip (frames used, coverage %, holes filled)
+ * - Export to GLB, OBJ, PLY, STL
  */
 @Composable
 fun ViewerRoomPanel(
@@ -84,12 +85,17 @@ fun ViewerRoomPanel(
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Column {
+            Column(modifier = Modifier.weight(1f)) {
                 Text("Viewer · عارض", style = MaterialTheme.typography.headlineSmall)
                 Text(
-                    text = active?.let { "${it.title} · ${it.frames.size} saved keyframes" } ?: "No active session",
+                    text = active?.let { "${it.title} · ${it.frames.size} ARCore keyframes" } ?: "No active session",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Text(
+                    text = "Depth source: ${uiState.depthSourceLabel}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.primary
                 )
             }
             IconButton(
@@ -145,7 +151,7 @@ fun ViewerRoomPanel(
                 .height(275.dp)
         )
 
-        // Render Modes + Sculpt Preview + AI Smooth Wall Research Toggles
+        // Render Modes + Sculpt Preview + Smooth-Wall Depth Filter
         Row(
             modifier = Modifier
                 .fillMaxWidth()
@@ -176,7 +182,7 @@ fun ViewerRoomPanel(
             FilterChip(
                 selected = uiState.aiSmoothWallBoost,
                 onClick = onToggleAiSmoothWall,
-                label = { Text("Smooth-Wall AI Depth") },
+                label = { Text("Smooth-Wall Filter") },
                 modifier = Modifier.testTag("ai_smooth_wall_chip")
             )
         }
@@ -255,18 +261,19 @@ fun ViewerRoomPanel(
             }
         }
 
-        // Structural Metrics, Dimension Measurement & Integrity Verification
+        // Build Quality Chip & Honest Structural Telemetry
         val stats = active?.lastBuiltMeshStats
         val objBounds = uiState.detectedObjectBounds
         val integrity = uiState.meshIntegrity
         if (stats != null || objBounds != null || integrity != null) {
+            val isArCoreScaled = stats != null && stats.framesUsed > 0 && stats.depthSource == "AI depth + ARCore scale"
             Surface(
                 color = MaterialTheme.colorScheme.surfaceContainer,
                 shape = MaterialTheme.shapes.medium
             ) {
                 Column(
                     modifier = Modifier.padding(14.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Icon(
@@ -277,21 +284,34 @@ fun ViewerRoomPanel(
                         )
                         Spacer(Modifier.width(6.dp))
                         Text(
-                            text = objBounds?.label ?: "Verified Metric 3D Mesh",
+                            text = objBounds?.label ?: if (isArCoreScaled) "ARCore-Scaled 3D Mesh" else "Reconstructed 3D Mesh",
                             style = MaterialTheme.typography.titleSmall
                         )
                     }
 
-                    val w = objBounds?.widthMeters ?: stats?.widthMeters ?: 0f
-                    val h = objBounds?.heightMeters ?: stats?.heightMeters ?: 0f
-                    val d = objBounds?.depthMeters ?: stats?.depthMeters ?: 0f
-                    Text(
-                        text = "Dimensions: ${"%.2f".format(w)}m (W) × ${"%.2f".format(h)}m (H) × ${"%.2f".format(d)}m (D)",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = MaterialTheme.colorScheme.primary
-                    )
-
                     if (stats != null) {
+                        // Post-build Quality Chip showing exact build telemetry
+                        AssistChip(
+                            onClick = {},
+                            label = {
+                                Text(
+                                    text = "Quality: ${stats.framesUsed} frames · ${stats.coveragePercent}% coverage · ${stats.holesFilled} holes filled",
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            },
+                            modifier = Modifier.testTag("build_quality_chip")
+                        )
+
+                        Text(
+                            text = if (isArCoreScaled) {
+                                "ARCore-scaled extents: ${"%.2f".format(stats.widthMeters)}m (W) × ${"%.2f".format(stats.heightMeters)}m (H) × ${"%.2f".format(stats.depthMeters)}m (D)"
+                            } else {
+                                "Bounds: ${"%.2f".format(stats.widthMeters)} × ${"%.2f".format(stats.heightMeters)} × ${"%.2f".format(stats.depthMeters)}"
+                            },
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary
+                        )
+
                         Text(
                             text = "Floor Y=0: ${if (stats.floorAlignedAtYZero) "Locked" else "Offset"} · " +
                                 "Walls: ${stats.detectedWallPlanes} planes · " +
@@ -302,7 +322,7 @@ fun ViewerRoomPanel(
                         )
                     } else if (integrity != null) {
                         Text(
-                            text = "${integrity.vertexCount} verts · ${integrity.triangleCount} tris · Normals ${(integrity.consistentNormalRatio * 100).toInt()}% valid",
+                            text = "${integrity.vertexCount} verts · ${integrity.triangleCount} tris · Normals ${(integrity.consistentNormalRatio * 100).toInt()}% valid (normalized coordinates)",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -320,8 +340,9 @@ fun ViewerRoomPanel(
                 modifier = Modifier.padding(14.dp),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
+                val hasArScale = stats != null && stats.framesUsed > 0
                 Text(
-                    text = "Export Metric 3D Mesh (Meters, Y-Up)",
+                    text = if (hasArScale) "Export 3D Mesh (ARCore Meters, Y-Up)" else "Export 3D Mesh",
                     style = MaterialTheme.typography.titleSmall
                 )
                 Row(

@@ -12,7 +12,6 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
-import androidx.compose.ui.unit.dp
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Category
 import androidx.compose.material.icons.filled.Face
@@ -36,11 +35,13 @@ import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.model.ScanType
 import com.example.ui.DebugConsoleSheet
 import com.example.ui.FaceScanScreen
 import com.example.ui.ObjectScanScreen
@@ -66,11 +67,14 @@ class MainActivity : ComponentActivity() {
 fun MeshCraftApp(viewModel: ScannerViewModel = viewModel()) {
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
     val pose by viewModel.poseTracker.pose.collectAsStateWithLifecycle()
+    val trackingStatus by viewModel.poseTracker.trackingStatus.collectAsStateWithLifecycle()
+    val trackingDetail by viewModel.poseTracker.trackingDetail.collectAsStateWithLifecycle()
+    val pointCloudCount by viewModel.poseTracker.lastPointCloudCount.collectAsStateWithLifecycle()
     val progress by viewModel.pipelineProgress.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
+    val lowRam = viewModel.isLowRamDevice()
 
-    // Auto-save active capture session when app moves to background
     DisposableEffect(lifecycleOwner) {
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) {
@@ -95,135 +99,143 @@ fun MeshCraftApp(viewModel: ScannerViewModel = viewModel()) {
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val useRail = maxWidth >= 700.dp
 
-    Scaffold(
-        modifier = Modifier.fillMaxSize(),
-        contentWindowInsets = WindowInsets.safeDrawing,
-        bottomBar = {
-            if (!useRail) {
-                NavigationBar(
-                    containerColor = MaterialTheme.colorScheme.surface
-                ) {
-                    navItems.forEach { (tab, filledIcon, outlinedIcon) ->
-                        val selected = uiState.activeTab == tab
-                        NavigationBarItem(
-                            selected = selected,
-                            onClick = { viewModel.selectTab(tab) },
-                            icon = {
-                                Icon(
-                                    imageVector = if (selected) filledIcon else outlinedIcon,
-                                    contentDescription = "${tab.labelEn} (${tab.labelAr})"
-                                )
+        Scaffold(
+            modifier = Modifier.fillMaxSize(),
+            contentWindowInsets = WindowInsets.safeDrawing,
+            bottomBar = {
+                if (!useRail) {
+                    NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                        navItems.forEach { (tab, filledIcon, outlinedIcon) ->
+                            val selected = uiState.activeTab == tab
+                            NavigationBarItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) filledIcon else outlinedIcon,
+                                        contentDescription = "${tab.labelEn} (${tab.labelAr})"
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        text = "${tab.labelEn}·${tab.labelAr}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        maxLines = 1
+                                    )
+                                },
+                                modifier = Modifier.testTag("nav_tab_${tab.route}")
+                            )
+                        }
+                    }
+                }
+            }
+        ) { innerPadding ->
+            Row(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                if (useRail) {
+                    NavigationRail {
+                        navItems.forEach { (tab, filledIcon, outlinedIcon) ->
+                            val selected = uiState.activeTab == tab
+                            NavigationRailItem(
+                                selected = selected,
+                                onClick = { viewModel.selectTab(tab) },
+                                icon = {
+                                    Icon(
+                                        imageVector = if (selected) filledIcon else outlinedIcon,
+                                        contentDescription = "${tab.labelEn} (${tab.labelAr})"
+                                    )
+                                },
+                                label = { Text("${tab.labelEn}·${tab.labelAr}", maxLines = 1) },
+                                modifier = Modifier.testTag("nav_tab_${tab.route}")
+                            )
+                        }
+                    }
+                }
+
+                Box(modifier = Modifier.fillMaxSize()) {
+                    when (uiState.activeTab) {
+                        AppTab.ROOM -> RoomScanScreen(
+                            uiState = uiState,
+                            pose = pose,
+                            poseTracker = viewModel.poseTracker,
+                            trackingStatus = trackingStatus,
+                            trackingDetail = trackingDetail,
+                            pointCloudCount = pointCloudCount,
+                            lowRamMode = lowRam,
+                            onLumaFrame = viewModel::onLiveAnalyzerFrame,
+                            onArCoreCapture = viewModel::onArCoreSampleCaptured,
+                            onCaptureRejected = viewModel::onArCoreCaptureRejected,
+                            onToggleHybridBurst = viewModel::toggleHybridBurst,
+                            onSetCaptureMode = viewModel::setCaptureMode,
+                            onToggleSpecular = viewModel::toggleSpecularCleanup,
+                            onResetSession = { viewModel.startFreshSession(ScanType.ROOM) },
+                            onOpenViewer = { viewModel.selectTab(AppTab.VIEWER) },
+                            onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
+                        )
+
+                        AppTab.OBJECT -> ObjectScanScreen(
+                            uiState = uiState,
+                            pose = pose,
+                            poseTracker = viewModel.poseTracker,
+                            trackingStatus = trackingStatus,
+                            trackingDetail = trackingDetail,
+                            lowRamMode = lowRam,
+                            onLumaFrame = viewModel::onLiveAnalyzerFrame,
+                            onArCoreCapture = viewModel::onArCoreSampleCaptured,
+                            onCaptureRejected = viewModel::onArCoreCaptureRejected,
+                            onToggleDomeLock = viewModel::toggleDomeLock,
+                            onToggleSpecular = viewModel::toggleSpecularCleanup,
+                            onBuildObjectGlb = {
+                                viewModel.selectTab(AppTab.VIEWER)
+                                viewModel.build3DRoom()
                             },
-                            label = {
-                                Text(
-                                    text = "${tab.labelEn}·${tab.labelAr}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    maxLines = 1
-                                )
+                            onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
+                        )
+
+                        AppTab.FACE -> FaceScanScreen(
+                            uiState = uiState,
+                            blendshapes = uiState.faceBlendshapes,
+                            landmarkSample = uiState.faceLandmarkSample,
+                            riggedMesh = uiState.activeMesh,
+                            onLumaFrame = viewModel::onLiveAnalyzerFrame,
+                            onAnalysisBitmap = viewModel::onFaceAnalysisBitmap,
+                            onInspectFaceInViewer = viewModel::inspectCurrentFaceMeshInViewer
+                        )
+
+                        AppTab.VIEWER -> ViewerRoomPanel(
+                            uiState = uiState,
+                            progress = progress,
+                            onSelectSession = viewModel::selectSavedSession,
+                            onDeleteSession = viewModel::deleteSession,
+                            onBuild3DRoom = viewModel::build3DRoom,
+                            onCancelBuild = viewModel::cancelBuild,
+                            onSetRenderMode = viewModel::setRenderMode,
+                            onToggleAiSmoothWall = viewModel::toggleAiSmoothWallBoost,
+                            onToggleSculptBrush = viewModel::toggleSculptBrush,
+                            onSculptTap = viewModel::applySculptPoke,
+                            onExport = viewModel::exportMesh,
+                            onShareExport = {
+                                viewModel.buildShareIntent()?.let { intent ->
+                                    context.startActivity(android.content.Intent.createChooser(intent, "Share 3D Mesh"))
+                                }
                             },
-                            modifier = Modifier.testTag("nav_tab_${tab.route}")
+                            onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
                         )
                     }
                 }
             }
         }
-    ) { innerPadding ->
-        Row(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-        ) {
-            if (useRail) {
-                NavigationRail {
-                    navItems.forEach { (tab, filledIcon, outlinedIcon) ->
-                        val selected = uiState.activeTab == tab
-                        NavigationRailItem(
-                            selected = selected,
-                            onClick = { viewModel.selectTab(tab) },
-                            icon = {
-                                Icon(
-                                    imageVector = if (selected) filledIcon else outlinedIcon,
-                                    contentDescription = "${tab.labelEn} (${tab.labelAr})"
-                                )
-                            },
-                            label = { Text("${tab.labelEn}·${tab.labelAr}", maxLines = 1) },
-                            modifier = Modifier.testTag("nav_tab_${tab.route}")
-                        )
-                    }
-                }
-            }
-
-            Box(modifier = Modifier.fillMaxSize()) {
-                when (uiState.activeTab) {
-                    AppTab.ROOM -> RoomScanScreen(
-                        uiState = uiState,
-                        pose = pose,
-                        onLumaFrame = viewModel::onLiveAnalyzerFrame,
-                        onCapturePhoto = viewModel::captureSingleFrame,
-                        onToggleHybridBurst = { viewModel.toggleHybridBurst() },
-                        onSetCaptureMode = viewModel::setCaptureMode,
-                        onToggleSpecular = viewModel::toggleSpecularCleanup,
-                        onGuidedSweep = viewModel::captureGuidedRoomSweep,
-                        onResetSession = { viewModel.startFreshSession(com.example.model.ScanType.ROOM) },
-                        onOpenViewer = { viewModel.selectTab(AppTab.VIEWER) },
-                        onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
-                    )
-
-                    AppTab.OBJECT -> ObjectScanScreen(
-                        uiState = uiState,
-                        pose = pose,
-                        onLumaFrame = viewModel::onLiveAnalyzerFrame,
-                        onCapturePhoto = viewModel::captureSingleFrame,
-                        onToggleDomeLock = viewModel::toggleDomeLock,
-                        onToggleSpecular = viewModel::toggleSpecularCleanup,
-                        onGalleryPhotosPicked = viewModel::scanObjectFromGalleryPhotos,
-                        onBuildObjectGlb = {
-                            viewModel.selectTab(AppTab.VIEWER)
-                            viewModel.build3DRoom()
-                        },
-                        onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
-                    )
-
-                    AppTab.FACE -> FaceScanScreen(
-                        pose = pose,
-                        blendshapes = uiState.faceBlendshapes,
-                        landmarkSample = uiState.faceLandmarkSample,
-                        riggedMesh = uiState.activeMesh,
-                        onLumaFrame = viewModel::onLiveAnalyzerFrame,
-                        onUpdateBlendshapes = viewModel::updateFaceBlendshapes,
-                        onCaptureExpression = viewModel::captureFaceExpressionSample,
-                        onGenerateCharacterFromPhotos = viewModel::generateAiCharacterFromPhotos
-                    )
-
-                    AppTab.VIEWER -> ViewerRoomPanel(
-                        uiState = uiState,
-                        progress = progress,
-                        onSelectSession = viewModel::selectSavedSession,
-                        onDeleteSession = viewModel::deleteSession,
-                        onBuild3DRoom = viewModel::build3DRoom,
-                        onCancelBuild = viewModel::cancelBuild,
-                        onSetRenderMode = viewModel::setRenderMode,
-                        onToggleAiSmoothWall = viewModel::toggleAiSmoothWallBoost,
-                        onToggleSculptBrush = viewModel::toggleSculptBrush,
-                        onSculptTap = viewModel::applySculptPoke,
-                        onExport = viewModel::exportMesh,
-                        onShareExport = {
-                            viewModel.buildShareIntent()?.let { intent ->
-                                context.startActivity(android.content.Intent.createChooser(intent, "Share 3D Mesh"))
-                            }
-                        },
-                        onOpenDebugConsole = { viewModel.toggleDebugConsole(true) }
-                    )
-                }
-            }
-        }
-    }
     }
 
     if (uiState.showDebugConsole) {
         DebugConsoleSheet(
             uiState = uiState,
             pose = pose,
+            trackingStatus = trackingStatus,
+            pointCloudCount = pointCloudCount,
             onDismiss = { viewModel.toggleDebugConsole(false) }
         )
     }

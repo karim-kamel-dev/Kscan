@@ -45,7 +45,7 @@ data class RoomBuildOutput(
 )
 
 /**
- * Orchestrates Stages 1–6 of the "Build 3D Room" (and Object) reconstruction pipeline
+ * Orchestrates Stages 1–6 of the "Build 3D Room" reconstruction pipeline
  * with sequential memory-bounded chunks, coroutine cancellation, and low-RAM fallback.
  */
 class RoomPipeline(
@@ -77,19 +77,21 @@ class RoomPipeline(
         }
 
         try {
-            // Check available JVM heap to enforce memory guardrails
             val rt = Runtime.getRuntime()
             val freeMb = (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024L * 1024L)
             val lowRamFallback = freeMb < 96L
             val maxKeyframes = if (lowRamFallback) 12 else 24
-            val voxelSize = if (lowRamFallback) 0.11f else if (session.scanType == ScanType.OBJECT) 0.025f else 0.08f
-            val gridRes = if (lowRamFallback) 14 else 20
+            val voxelSize = when {
+                lowRamFallback -> 0.10f
+                session.scanType == ScanType.OBJECT -> 0.025f
+                else -> 0.055f
+            }
 
             // Stage 1: Frame & Pose Ingestion
             _progress.value = PipelineProgress(
                 stage = PipelineStage.INGESTING,
                 fraction = 0.12f,
-                detail = "Filtering keyframes & normalizing poses (RAM budget ${freeMb}MB)...",
+                detail = "Filtering keyframes & loading ARCore poses (RAM budget ${freeMb}MB)...",
                 isLowRamFallback = lowRamFallback,
                 isRunning = true
             )
@@ -107,7 +109,7 @@ class RoomPipeline(
                 coroutineContext.ensureActive()
                 val loadedDepth = sessionStore.loadDepthMap(session.sessionId, frame.depthFileName)
                 if (loadedDepth != null) {
-                    val downsampled = if (lowRamFallback && loadedDepth.width > 36) {
+                    val downsampled = if (lowRamFallback && loadedDepth.width > 40) {
                         downsampleDepthMap(loadedDepth, 32, 24)
                     } else {
                         loadedDepth
@@ -116,11 +118,15 @@ class RoomPipeline(
                 }
             }
 
-            // Stage 2: Depth Processing & Fusion
+            if (loadedPairs.isEmpty()) {
+                throw IllegalStateException("No valid ARCore-scaled keyframes available to build.")
+            }
+
+            // Stage 2: Depth Processing & TSDF Voxel Fusion
             _progress.value = PipelineProgress(
                 stage = PipelineStage.FUSING_DEPTH,
                 fraction = 0.36f,
-                detail = "Masking edges & fusing ${loadedPairs.size} depth maps into voxel volume...",
+                detail = "Masking edges & integrating ${loadedPairs.size} depth maps into TSDF volume...",
                 isLowRamFallback = lowRamFallback,
                 isRunning = true
             )
@@ -133,16 +139,16 @@ class RoomPipeline(
                 smoothWallDepthBoost = smoothWallAiBoost
             )
             log(
-                "Stage 2 [Fusion]: ${fusionResult.points.size} fused voxels " +
+                "Stage 2 [TSDF Fusion]: ${fusionResult.points.size} surface voxels " +
                     "(raw=${fusionResult.rawProjectedCount}, edgeMasked=${fusionResult.maskedEdgeCount}, " +
-                    "outliersRemoved=${fusionResult.removedOutliersCount}, aiSmoothWall=$smoothWallAiBoost)"
+                    "outliersRemoved=${fusionResult.removedOutliersCount}, voxel=${"%.3f".format(voxelSize)}m)"
             )
 
             // Stage 3: Floor Detection & Structural Plane Alignment
             _progress.value = PipelineProgress(
                 stage = PipelineStage.DETECTING_FLOOR,
                 fraction = 0.58f,
-                detail = "Running RANSAC floor (Y=0) & smooth wall plane alignment...",
+                detail = "Running RANSAC floor (Y=0), wall & ceiling plane detection...",
                 isLowRamFallback = lowRamFallback,
                 isRunning = true
             )
@@ -153,38 +159,37 @@ class RoomPipeline(
                 smoothWallRegularization = true
             )
             log(
-                "Stage 3 [Floor/Walls]: floorDetected=${alignment.floorDetected}, " +
-                    "floorAlign=${"%.2f".format(alignment.floorNormalAlignment)}, " +
-                    "walls=${alignment.wallPlanes.size}, snappedPts=${alignment.snappedWallPointsCount}"
+                "Stage 3 [RANSAC Planes]: floorDetected=${alignment.floorDetected}, " +
+                    "ceiling=${alignment.ceilingPlane != null}, walls=${alignment.wallPlanes.size}, " +
+                    "snappedPts=${alignment.snappedWallPointsCount}"
             )
 
-            // Stage 4: Mesh Extraction & Cleanup
+            // Stage 4: Marching Cubes Surface Extraction, Hole Filling & Cleanup
             _progress.value = PipelineProgress(
                 stage = PipelineStage.BUILDING_MESH,
                 fraction = 0.78f,
-                detail = "Extracting structural mesh, corner-safe smoothing & normal verification...",
+                detail = "Running Marching Cubes, filling small holes & smoothing planes...",
                 isLowRamFallback = lowRamFallback,
                 isRunning = true
             )
             coroutineContext.ensureActive()
 
             val safeName = session.title.replace(Regex("[^A-Za-z0-9_-]"), "_").ifBlank { "room_scan" }
-            val mesh = if (session.scanType == ScanType.OBJECT) {
-                meshBuilder.buildObjectMesh(safeName, alignment.alignedPoints).first
-            } else {
-                meshBuilder.buildRoomMesh(
-                    name = safeName,
-                    alignment = alignment,
-                    cellResolution = gridRes,
-                    applyCornerSafeSmoothing = true
-                )
-            }
+            val builtResult = meshBuilder.buildMeshFromTsdf(
+                name = safeName,
+                tsdfVolume = fusionResult.tsdfVolume,
+                alignment = alignment,
+                floorDetector = floorDetector,
+                applyCornerSafeSmoothing = true,
+                applyPlaneRegularization = session.scanType == ScanType.ROOM
+            )
+            val mesh = builtResult.mesh
 
             // Stage 5: Integrity Validation & Export Prep
             _progress.value = PipelineProgress(
                 stage = PipelineStage.EXPORTING,
                 fraction = 0.94f,
-                detail = "Verifying winding consistency & metric scale across formats...",
+                detail = "Verifying winding consistency & ARCore scale...",
                 isLowRamFallback = lowRamFallback,
                 isRunning = true
             )
@@ -193,9 +198,15 @@ class RoomPipeline(
             val integrity = mesh.validateIntegrity()
             val bounds = mesh.computeBounds()
             val durationMs = System.currentTimeMillis() - startMs
+            val coverageReport = qualityGuard.checkMultiViewCoverage(
+                session.frames,
+                session.multiViewGridCounts
+            )
+            val coveragePct = (coverageReport.coverageFraction * 100f).toInt().coerceIn(0, 100)
 
             log(
-                "Stage 4-5 [Mesh/Verify]: verts=${mesh.vertexCount}, tris=${mesh.triangleCount}, " +
+                "Stage 4-5 [MarchingCubes/Verify]: verts=${mesh.vertexCount}, tris=${mesh.triangleCount}, " +
+                    "holesFilled=${builtResult.holesFilled}, coverage=$coveragePct%, " +
                     "size=${"%.2f".format(bounds.widthMeters)}x${"%.2f".format(bounds.heightMeters)}x${"%.2f".format(bounds.depthMeters)}m, " +
                     "normalConsistency=${(integrity.consistentNormalRatio * 100).toInt()}%, valid=${integrity.isValid}"
             )
@@ -209,13 +220,17 @@ class RoomPipeline(
                 floorAlignedAtYZero = alignment.floorDetected || kotlin.math.abs(bounds.minY) < 0.05f,
                 detectedWallPlanes = alignment.wallPlanes.size,
                 normalConsistencyRatio = integrity.consistentNormalRatio,
-                buildDurationMs = durationMs
+                buildDurationMs = durationMs,
+                framesUsed = loadedPairs.size,
+                coveragePercent = coveragePct,
+                holesFilled = builtResult.holesFilled,
+                depthSource = "AI depth + ARCore scale"
             )
 
             _progress.value = PipelineProgress(
                 stage = PipelineStage.COMPLETED,
                 fraction = 1f,
-                detail = "Built ${mesh.triangleCount} triangles (${"%.1f".format(bounds.widthMeters)}m × ${"%.1f".format(bounds.depthMeters)}m)",
+                detail = "Built ${mesh.triangleCount} tris · ${loadedPairs.size} frames · ${builtResult.holesFilled} holes filled",
                 isLowRamFallback = lowRamFallback,
                 isRunning = false
             )
@@ -255,6 +270,25 @@ class RoomPipeline(
                 colors[dIdx] = src.colorRgb[sIdx]
             }
         }
-        return DepthMap(targetW, targetH, depths, conf, colors)
+        val sxScale = targetW.toFloat() / src.width
+        val syScale = targetH.toFloat() / src.height
+        return DepthMap(
+            width = targetW,
+            height = targetH,
+            depthsMeters = depths,
+            confidence = conf,
+            colorRgb = colors,
+            intrinsics = src.intrinsics.copy(
+                width = targetW,
+                height = targetH,
+                fx = src.intrinsics.fx * sxScale,
+                fy = src.intrinsics.fy * syScale,
+                cx = src.intrinsics.cx * sxScale,
+                cy = src.intrinsics.cy * syScale
+            ),
+            scaleFactor = src.scaleFactor,
+            shiftFactor = src.shiftFactor,
+            arPointCorrespondences = src.arPointCorrespondences
+        )
     }
 }

@@ -21,9 +21,8 @@
     <string name="unlock_dome">Unlock Dome</string>
     <string name="gallery_import">Scan Gallery Photos</string>
     <string name="camera_permission_title">Camera Access for 3D Scanning</string>
-    <string name="camera_permission_rationale">Enable the camera for live AR coverage, object dome tracking, and facial landmark capture—or use offline Sensor/Gallery mode anytime.</string>
+    <string name="camera_permission_rationale">Camera access is required for live ARCore 6-DoF tracking, MiDaS depth estimation, and MediaPipe Face Landmarker.</string>
     <string name="grant_camera">Enable Camera</string>
-    <string name="use_offline_studio">Offline Sensor / Gallery</string>
 
     <!-- Viewer & Reconstruction -->
     <string name="build_3d_room">Build 3D Room</string>

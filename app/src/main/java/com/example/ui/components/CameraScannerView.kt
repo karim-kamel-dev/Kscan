@@ -14,7 +14,6 @@ import androidx.camera.core.ImageProxy
 import androidx.camera.core.Preview
 import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.camera.view.PreviewView
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -28,17 +27,16 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material3.Button
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
@@ -50,22 +48,19 @@ import androidx.compose.ui.viewinterop.AndroidView
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.R
-import com.example.model.CameraPose
 import java.util.concurrent.Executors
 
 /**
- * Transparent/passthrough CameraX Preview + ImageAnalysis + ImageCapture container.
- * Uses PreviewView.ImplementationMode.COMPATIBLE (TextureView) so Compose Canvas AR overlays
- * remain crisp and genuinely transparent over live camera video without SurfaceView z-order occlusion.
- * Falls back gracefully to an interactive Sensor-Assisted Passthrough Studio when camera permission
- * is declined or on camera-less test devices.
+ * Transparent/passthrough CameraX Preview + ImageAnalysis container (used by the Face tab for
+ * MediaPipe Face Landmarker). Uses TextureView-backed PreviewView so Compose Canvas overlays
+ * remain transparent and crisp.
  */
 @Composable
 fun CameraScannerView(
     useFrontCamera: Boolean,
-    pose: CameraPose,
     modifier: Modifier = Modifier,
     onLumaFrame: (ByteArray, Int, Int, Int) -> Unit,
+    onAnalysisBitmap: ((Bitmap) -> Unit)? = null,
     onImageCaptureReady: ((() -> Unit) -> Unit)? = null,
     onBitmapCaptured: (Bitmap?) -> Unit = {},
     overlayContent: @Composable () -> Unit
@@ -79,18 +74,17 @@ fun CameraScannerView(
                 PackageManager.PERMISSION_GRANTED
         )
     }
-    var offlineSensorMode by remember { mutableStateOf(false) }
     var cameraAvailable by remember { mutableStateOf(true) }
 
     val permissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         hasCameraPermission = granted
-        if (!granted) offlineSensorMode = true
     }
 
     val analyzerExecutor = remember { Executors.newSingleThreadExecutor() }
     var imageCaptureRef by remember { mutableStateOf<ImageCapture?>(null) }
+    var lastBitmapDispatchMs by remember { mutableLongStateOf(0L) }
 
     DisposableEffect(Unit) {
         onDispose { analyzerExecutor.shutdown() }
@@ -130,12 +124,11 @@ fun CameraScannerView(
     onImageCaptureReady?.invoke(captureTrigger)
 
     Box(modifier = modifier.background(Color.Transparent)) {
-        if (hasCameraPermission && cameraAvailable && !offlineSensorMode) {
+        if (hasCameraPermission && cameraAvailable) {
             AndroidView(
                 modifier = Modifier.fillMaxSize(),
                 factory = { ctx ->
                     PreviewView(ctx).apply {
-                        // TextureView-backed mode guarantees transparent Compose AR Canvas overlays stay visible
                         implementationMode = PreviewView.ImplementationMode.COMPATIBLE
                         scaleType = PreviewView.ScaleType.FILL_CENTER
                         setBackgroundColor(android.graphics.Color.TRANSPARENT)
@@ -174,6 +167,27 @@ fun CameraScannerView(
                                             buf.get(bytes)
                                             onLumaFrame(bytes, proxy.width, proxy.height, plane.rowStride)
                                         }
+                                        val now = System.currentTimeMillis()
+                                        if (onAnalysisBitmap != null && now - lastBitmapDispatchMs >= 160L) {
+                                            lastBitmapDispatchMs = now
+                                            runCatching {
+                                                val bmp = proxy.toBitmap()
+                                                val rot = proxy.imageInfo.rotationDegrees.toFloat()
+                                                val targetW = 320
+                                                val targetH = ((bmp.height * 320f) / bmp.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                                                val scaled = Bitmap.createScaledBitmap(bmp, targetW, targetH, true)
+                                                if (scaled !== bmp) bmp.recycle()
+                                                val m = Matrix().apply {
+                                                    if (rot != 0f) postRotate(rot)
+                                                    if (useFrontCamera) postScale(-1f, 1f)
+                                                }
+                                                val oriented = Bitmap.createBitmap(
+                                                    scaled, 0, 0, scaled.width, scaled.height, m, true
+                                                )
+                                                if (oriented !== scaled) scaled.recycle()
+                                                onAnalysisBitmap(oriented)
+                                            }
+                                        }
                                         proxy.close()
                                     }
                                 }
@@ -193,19 +207,36 @@ fun CameraScannerView(
                 }
             )
         } else {
-            // Sensor-assisted Passthrough Studio fallback (transparent grid over live horizon)
-            SensorPassthroughBackdrop(pose = pose, modifier = Modifier.fillMaxSize())
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(
+                        Brush.verticalGradient(
+                            listOf(Color(0xFF0E1722), Color(0xFF132230), Color(0xFF0D131A))
+                        )
+                    ),
+                contentAlignment = Alignment.Center
+            ) {
+                if (hasCameraPermission) {
+                    Text(
+                        text = "Front camera unavailable on this device",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        textAlign = TextAlign.Center,
+                        modifier = Modifier.padding(16.dp)
+                    )
+                }
+            }
         }
 
-        // Transparent AR HUD / Grid / Dome / Face Landmark overlay
         overlayContent()
 
-        if (!hasCameraPermission && !offlineSensorMode) {
+        if (!hasCameraPermission) {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(Color(0xCC0A0E14))
-                    .padding(24.dp),
+                    .padding(16.dp),
                 contentAlignment = Alignment.Center
             ) {
                 Column(
@@ -217,69 +248,21 @@ fun CameraScannerView(
                         contentDescription = null,
                         tint = MaterialTheme.colorScheme.primary
                     )
-                    Spacer(Modifier.height(12.dp))
+                    Spacer(Modifier.height(8.dp))
                     Text(
                         text = stringResource(R.string.camera_permission_title),
-                        style = MaterialTheme.typography.titleLarge,
+                        style = MaterialTheme.typography.titleMedium,
                         color = MaterialTheme.colorScheme.onSurface,
                         textAlign = TextAlign.Center
                     )
-                    Spacer(Modifier.height(8.dp))
-                    Text(
-                        text = stringResource(R.string.camera_permission_rationale),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center
-                    )
-                    Spacer(Modifier.height(16.dp))
+                    Spacer(Modifier.height(12.dp))
                     Button(
                         onClick = { permissionLauncher.launch(Manifest.permission.CAMERA) },
                         modifier = Modifier.testTag("grant_camera_button")
                     ) {
                         Text(stringResource(R.string.grant_camera))
                     }
-                    Spacer(Modifier.height(8.dp))
-                    OutlinedButton(
-                        onClick = { offlineSensorMode = true },
-                        modifier = Modifier.testTag("offline_sensor_mode_button")
-                    ) {
-                        Text(stringResource(R.string.use_offline_studio))
-                    }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun SensorPassthroughBackdrop(pose: CameraPose, modifier: Modifier = Modifier) {
-    val horizonColor = MaterialTheme.colorScheme.primary.copy(alpha = 0.25f)
-    Box(
-        modifier = modifier.background(
-            Brush.verticalGradient(
-                listOf(Color(0xFF0E1722), Color(0xFF132230), Color(0xFF0D131A))
-            )
-        )
-    ) {
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            val pitchOffset = (pose.pitchDeg / 60f) * (size.height * 0.3f)
-            val horizonY = size.height * 0.5f + pitchOffset
-            drawLine(
-                color = horizonColor,
-                start = Offset(0f, horizonY),
-                end = Offset(size.width, horizonY),
-                strokeWidth = 2f
-            )
-            // Perspective floor depth rays driven by sensor yaw
-            val yawShift = ((pose.yawDeg % 45f) / 45f) * (size.width * 0.15f)
-            for (i in -4..4) {
-                val bottomX = size.width * 0.5f + i * (size.width * 0.18f) - yawShift
-                drawLine(
-                    color = Color(0xFF22D3EE).copy(alpha = 0.14f),
-                    start = Offset(size.width * 0.5f, horizonY),
-                    end = Offset(bottomX, size.height),
-                    strokeWidth = 1.4f
-                )
             }
         }
     }

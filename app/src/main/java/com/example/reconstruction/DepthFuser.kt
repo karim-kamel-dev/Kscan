@@ -1,21 +1,20 @@
 package com.example.reconstruction
 
-import android.graphics.Bitmap
+import com.example.model.ArCorePointSample
 import com.example.model.CameraIntrinsics
 import com.example.model.CameraPose
 import com.example.model.DepthMap
-import com.example.model.ScanType
 import com.example.model.Vec3
 import com.example.model.blueOf
 import com.example.model.greenOf
 import com.example.model.packArgb
 import com.example.model.redOf
 import kotlin.math.abs
-import kotlin.math.cos
+import kotlin.math.ceil
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
-import kotlin.math.sin
 import kotlin.math.sqrt
 
 data class FusedPoint(
@@ -25,60 +24,70 @@ data class FusedPoint(
     val confidence: Float
 )
 
+data class TsdfVolume(
+    val originX: Float,
+    val originY: Float,
+    val originZ: Float,
+    val voxelSize: Float,
+    val nx: Int,
+    val ny: Int,
+    val nz: Int,
+    val truncDist: Float,
+    val tsdf: FloatArray,
+    val weights: FloatArray,
+    val colors: IntArray
+) {
+    fun index(ix: Int, iy: Int, iz: Int): Int = (iz * ny + iy) * nx + ix
+}
+
 data class DepthFusionResult(
     val points: List<FusedPoint>,
+    val tsdfVolume: TsdfVolume?,
     val rawProjectedCount: Int,
     val maskedEdgeCount: Int,
     val removedOutliersCount: Int
 )
 
 /**
- * Stage 2: Masks low-confidence and depth-discontinuity edge pixels, back-projects depth maps
- * into unified world coordinates, fuses into a spatial voxel hash (TSDF-weighted), and removes
- * isolated floating statistical outliers.
+ * Stage 2:
+ * - Calibrates relative inverse depth from MiDaS small into metric depth using synchronized ARCore
+ *   PointCloud & tracked Plane correspondences (skipping frames with insufficient ARCore points).
+ * - Masks low-confidence and steep depth-discontinuity edge pixels.
+ * - Integrates depth maps into a memory-bounded 3D TSDF voxel grid for Marching Cubes extraction.
  */
 class DepthFuser(
-    private val minConfidence: Float = 0.25f,
+    private val minConfidence: Float = 0.22f,
     private val edgeJumpThresholdMeters: Float = 0.45f,
-    private val minDepthMeters: Float = 0.22f,
+    private val minDepthMeters: Float = 0.20f,
     private val maxDepthMeters: Float = 6.5f
 ) {
 
     fun fuseFrames(
         frames: List<Pair<CameraPose, DepthMap>>,
-        voxelSizeMeters: Float = 0.08f,
+        voxelSizeMeters: Float = 0.06f,
         metricScale: Float = 1.0f,
         smoothWallDepthBoost: Boolean = false
     ): DepthFusionResult {
-        if (frames.isEmpty()) return DepthFusionResult(emptyList(), 0, 0, 0)
+        if (frames.isEmpty()) {
+            return DepthFusionResult(emptyList(), null, 0, 0, 0)
+        }
 
-        data class VoxelAccum(
-            var sumX: Float = 0f,
-            var sumY: Float = 0f,
-            var sumZ: Float = 0f,
-            var sumR: Float = 0f,
-            var sumG: Float = 0f,
-            var sumB: Float = 0f,
-            var sumWeight: Float = 0f,
-            var maxConf: Float = 0f
-        )
-
-        val voxelMap = HashMap<Long, VoxelAccum>(4096)
+        // First pass: back-project valid depth pixels to determine tight world bounding box
+        val projectedPoints = ArrayList<FusedPoint>(4096)
         var rawProjected = 0
         var maskedEdge = 0
+        var minX = Float.POSITIVE_INFINITY
+        var minY = Float.POSITIVE_INFINITY
+        var minZ = Float.POSITIVE_INFINITY
+        var maxX = Float.NEGATIVE_INFINITY
+        var maxY = Float.NEGATIVE_INFINITY
+        var maxZ = Float.NEGATIVE_INFINITY
 
         for ((pose, depthMap) in frames) {
             val w = depthMap.width
             val h = depthMap.height
             if (w < 3 || h < 3) continue
-            val intrinsics = CameraIntrinsics(width = w, height = h)
-
-            val yawRad = Math.toRadians(pose.yawDeg.toDouble()).toFloat()
-            val pitchRad = Math.toRadians(pose.pitchDeg.toDouble()).toFloat()
-            val cosY = cos(yawRad)
-            val sinY = sin(yawRad)
-            val cosP = cos(pitchRad)
-            val sinP = sin(pitchRad)
+            val intrinsics = depthMap.intrinsics
 
             for (y in 1 until h - 1) {
                 for (x in 1 until w - 1) {
@@ -89,7 +98,6 @@ class DepthFuser(
                         continue
                     }
 
-                    // Edge / flying-pixel masking on sharp depth discontinuities
                     val dL = depthMap.depthsMeters[idx - 1] * metricScale
                     val dR = depthMap.depthsMeters[idx + 1] * metricScale
                     val dU = depthMap.depthsMeters[idx - w] * metricScale
@@ -103,211 +111,408 @@ class DepthFuser(
                         continue
                     }
 
-                    // Optional smooth-wall depth denoising pass (bilateral-style 3x3 blend)
                     val effectiveZ = if (smoothWallDepthBoost && maxJump < 0.08f) {
                         (zCam * 2f + dL + dR + dU + dD) / 6f
                     } else {
                         zCam
                     }
 
-                    // Unproject pixel -> camera space (X right, Y up, -Z forward)
+                    // Camera space (+X right, +Y up, -Z forward)
                     val xCam = ((x - intrinsics.cx) / intrinsics.fx) * effectiveZ
                     val yCam = -((y - intrinsics.cy) / intrinsics.fy) * effectiveZ
-                    val zForward = -effectiveZ
-
-                    // Apply pitch then yaw rotation to world space
-                    val yPitch = yCam * cosP - zForward * sinP
-                    val zPitch = yCam * sinP + zForward * cosP
-
-                    val xWorld = xCam * cosY + zPitch * sinY + pose.position.x
-                    val yWorld = yPitch + pose.position.y
-                    val zWorld = -xCam * sinY + zPitch * cosY + pose.position.z
+                    val pWorld = cameraToWorld(Vec3(xCam, yCam, -effectiveZ), pose)
 
                     rawProjected++
+                    if (pWorld.x < minX) minX = pWorld.x
+                    if (pWorld.y < minY) minY = pWorld.y
+                    if (pWorld.z < minZ) minZ = pWorld.z
+                    if (pWorld.x > maxX) maxX = pWorld.x
+                    if (pWorld.y > maxY) maxY = pWorld.y
+                    if (pWorld.z > maxZ) maxZ = pWorld.z
 
-                    val vx = (xWorld / voxelSizeMeters).roundToInt()
-                    val vy = (yWorld / voxelSizeMeters).roundToInt()
-                    val vz = (zWorld / voxelSizeMeters).roundToInt()
-                    val key = packVoxelKey(vx, vy, vz)
-
-                    val rgb = depthMap.colorRgb[idx]
-                    val wWeight = conf / (1f + 0.15f * effectiveZ)
-                    val acc = voxelMap.getOrPut(key) { VoxelAccum() }
-                    acc.sumX += xWorld * wWeight
-                    acc.sumY += yWorld * wWeight
-                    acc.sumZ += zWorld * wWeight
-                    acc.sumR += redOf(rgb) * wWeight
-                    acc.sumG += greenOf(rgb) * wWeight
-                    acc.sumB += blueOf(rgb) * wWeight
-                    acc.sumWeight += wWeight
-                    acc.maxConf = max(acc.maxConf, conf)
+                    projectedPoints.add(
+                        FusedPoint(
+                            position = pWorld,
+                            color = depthMap.colorRgb[idx],
+                            weight = conf,
+                            confidence = conf
+                        )
+                    )
                 }
             }
         }
 
-        // Convert voxel centroids and run statistical radius outlier filtering
-        val voxelPoints = HashMap<Long, FusedPoint>(voxelMap.size)
-        for ((key, acc) in voxelMap) {
-            if (acc.sumWeight <= 0f) continue
-            val inv = 1f / acc.sumWeight
-            val r = (acc.sumR * inv).toInt().coerceIn(0, 255)
-            val g = (acc.sumG * inv).toInt().coerceIn(0, 255)
-            val b = (acc.sumB * inv).toInt().coerceIn(0, 255)
-            voxelPoints[key] = FusedPoint(
-                position = Vec3(acc.sumX * inv, acc.sumY * inv, acc.sumZ * inv),
-                color = packArgb(r, g, b),
-                weight = acc.sumWeight,
-                confidence = acc.maxConf
-            )
+        if (projectedPoints.isEmpty() || !minX.isFinite()) {
+            return DepthFusionResult(emptyList(), null, rawProjected, maskedEdge, 0)
         }
 
-        var removedOutliers = 0
-        val cleanPoints = ArrayList<FusedPoint>(voxelPoints.size)
-        for ((key, pt) in voxelPoints) {
-            val vx = unpackX(key)
-            val vy = unpackY(key)
-            val vz = unpackZ(key)
-            var neighbors = 0
-            for (dx in -1..1) {
-                for (dy in -1..1) {
-                    for (dz in -1..1) {
-                        if (dx == 0 && dy == 0 && dz == 0) continue
-                        if (voxelPoints.containsKey(packVoxelKey(vx + dx, vy + dy, vz + dz))) {
-                            neighbors++
+        // Pad bounds slightly for TSDF truncation margin and adapt voxel size to stay within mobile RAM cap
+        val pad = max(0.18f, voxelSizeMeters * 3f)
+        minX -= pad; minY -= pad; minZ -= pad
+        maxX += pad; maxY += pad; maxZ += pad
+
+        val spanX = (maxX - minX).coerceAtLeast(voxelSizeMeters * 4f)
+        val spanY = (maxY - minY).coerceAtLeast(voxelSizeMeters * 4f)
+        val spanZ = (maxZ - minZ).coerceAtLeast(voxelSizeMeters * 4f)
+
+        // Cap total voxels at ~190k so TSDF arrays stay well under ~3 MB on mobile RAM
+        val maxVoxels = 190_000.0
+        val estimatedCount = (spanX / voxelSizeMeters) * (spanY / voxelSizeMeters) * (spanZ / voxelSizeMeters)
+        val effVoxel = if (estimatedCount > maxVoxels) {
+            val scaleUp = Math.cbrt(estimatedCount / maxVoxels).toFloat()
+            voxelSizeMeters * scaleUp
+        } else {
+            voxelSizeMeters
+        }
+
+        val nx = (ceil(spanX / effVoxel).toInt() + 1).coerceIn(8, 128)
+        val ny = (ceil(spanY / effVoxel).toInt() + 1).coerceIn(8, 128)
+        val nz = (ceil(spanZ / effVoxel).toInt() + 1).coerceIn(8, 128)
+        val totalVoxels = nx * ny * nz
+        val truncDist = effVoxel * 1.6f
+
+        val tsdf = FloatArray(totalVoxels) { 1f }
+        val weights = FloatArray(totalVoxels) { 0f }
+        val colors = IntArray(totalVoxels) { packArgb(160, 170, 182) }
+
+        // Second pass: integrate each depth map into 3D TSDF grid
+        for ((pose, depthMap) in frames) {
+            val w = depthMap.width
+            val h = depthMap.height
+            if (w < 3 || h < 3) continue
+            val intr = depthMap.intrinsics
+
+            for (iz in 0 until nz) {
+                val wz = minZ + iz * effVoxel
+                for (iy in 0 until ny) {
+                    val wy = minY + iy * effVoxel
+                    for (ix in 0 until nx) {
+                        val wx = minX + ix * effVoxel
+                        val pCam = worldToCamera(Vec3(wx, wy, wz), pose)
+                        val zVoxel = -pCam.z
+                        if (zVoxel < minDepthMeters || zVoxel > maxDepthMeters + truncDist) continue
+
+                        val uF = intr.fx * (pCam.x / zVoxel) + intr.cx
+                        val vF = intr.fy * (-pCam.y / zVoxel) + intr.cy
+                        val u0 = floor(uF).toInt()
+                        val v0 = floor(vF).toInt()
+                        if (u0 !in 1 until w - 2 || v0 !in 1 until h - 2) continue
+
+                        val i00 = v0 * w + u0
+                        val i10 = i00 + 1
+                        val i01 = i00 + w
+                        val i11 = i01 + 1
+
+                        val c00 = depthMap.confidence[i00]
+                        val c10 = depthMap.confidence[i10]
+                        val c01 = depthMap.confidence[i01]
+                        val c11 = depthMap.confidence[i11]
+                        if (c00 < minConfidence || c10 < minConfidence || c01 < minConfidence || c11 < minConfidence) continue
+
+                        val d00 = depthMap.depthsMeters[i00] * metricScale
+                        val d10 = depthMap.depthsMeters[i10] * metricScale
+                        val d01 = depthMap.depthsMeters[i01] * metricScale
+                        val d11 = depthMap.depthsMeters[i11] * metricScale
+                        if (!d00.isFinite() || !d10.isFinite() || !d01.isFinite() || !d11.isFinite()) continue
+
+                        val dMin = min(min(d00, d10), min(d01, d11))
+                        val dMax = max(max(d00, d10), max(d01, d11))
+                        val jump = dMax - dMin
+
+                        // If all 4 depth samples are strictly behind voxel + truncDist, safely carve empty space (+1f)
+                        if (dMin > zVoxel + truncDist && dMax <= 12.0f) {
+                            val vIdx = (iz * ny + iy) * nx + ix
+                            val oldW = weights[vIdx]
+                            val addW = min(c00, min(c10, min(c01, c11))).coerceIn(0.1f, 1f)
+                            val newW = min(64f, oldW + addW)
+                            tsdf[vIdx] = (tsdf[vIdx] * oldW + 1f * addW) / newW
+                            weights[vIdx] = newW
+                            continue
+                        }
+
+                        // Mask sharp depth discontinuities before interpolation
+                        if (jump > edgeJumpThresholdMeters) continue
+
+                        val tx = uF - u0
+                        val ty = vF - v0
+                        val surfDepth = (d00 * (1f - tx) + d10 * tx) * (1f - ty) +
+                            (d01 * (1f - tx) + d11 * tx) * ty
+                        val conf = (c00 + c10 + c01 + c11) * 0.25f
+                        val pIdx = vF.roundToInt().coerceIn(0, h - 1) * w + uF.roundToInt().coerceIn(0, w - 1)
+                        if (conf < minConfidence || !surfDepth.isFinite() || surfDepth < minDepthMeters) continue
+
+                        // Estimate local surface tilt relative to camera ray using finite depth differences
+                        val gradU = max(abs(d10 - d00), abs(d11 - d01))
+                        val gradV = max(abs(d01 - d00), abs(d11 - d10))
+                        val pixelWorldStepX = surfDepth / intr.fx.coerceAtLeast(1f)
+                        val pixelWorldStepY = surfDepth / intr.fy.coerceAtLeast(1f)
+                        val slopeX = gradU / pixelWorldStepX.coerceAtLeast(1e-4f)
+                        val slopeY = gradV / pixelWorldStepY.coerceAtLeast(1e-4f)
+                        val tanThetaSq = slopeX * slopeX + slopeY * slopeY
+                        val cosTheta = 1f / sqrt(1f + tanThetaSq)
+
+                        // Signed distance projected along estimated surface normal direction
+                        val rawSdf = surfDepth - zVoxel
+                        val perpSdf = rawSdf * cosTheta
+                        if (perpSdf < -truncDist) continue
+                        // Avoid carving behind steep grazing surfaces where projective depth is unreliable
+                        if (perpSdf < 0f && cosTheta < 0.50f) continue
+
+                        val normSdf = (perpSdf / truncDist).coerceIn(-1f, 1f)
+                        val vIdx = (iz * ny + iy) * nx + ix
+                        val oldW = weights[vIdx]
+                        val incidenceWeight = cosTheta * cosTheta * cosTheta
+                        val addW = (conf * incidenceWeight).coerceIn(0.02f, 1f)
+                        val newW = min(64f, oldW + addW)
+
+                        tsdf[vIdx] = (tsdf[vIdx] * oldW + normSdf * addW) / newW
+                        weights[vIdx] = newW
+
+                        // Update voxel color near the surface band
+                        if (abs(perpSdf) <= truncDist && surfDepth <= maxDepthMeters) {
+                            val rgb = depthMap.colorRgb[pIdx]
+                            if (oldW <= 0f) {
+                                colors[vIdx] = rgb
+                            } else {
+                                val cOld = colors[vIdx]
+                                val alpha = addW / newW
+                                val nr = (redOf(cOld) * (1f - alpha) + redOf(rgb) * alpha).roundToInt().coerceIn(0, 255)
+                                val ng = (greenOf(cOld) * (1f - alpha) + greenOf(rgb) * alpha).roundToInt().coerceIn(0, 255)
+                                val nb = (blueOf(cOld) * (1f - alpha) + blueOf(rgb) * alpha).roundToInt().coerceIn(0, 255)
+                                colors[vIdx] = packArgb(nr, ng, nb)
+                            }
                         }
                     }
                 }
             }
-            if (neighbors >= 1 || voxelPoints.size < 40) {
-                cleanPoints.add(pt)
-            } else {
-                removedOutliers++
+        }
+
+        val volume = TsdfVolume(
+            originX = minX,
+            originY = minY,
+            originZ = minZ,
+            voxelSize = effVoxel,
+            nx = nx,
+            ny = ny,
+            nz = nz,
+            truncDist = truncDist,
+            tsdf = tsdf,
+            weights = weights,
+            colors = colors
+        )
+
+        // Extract fused zero-crossing surface points for RANSAC floor/wall/ceiling detection
+        val surfacePoints = ArrayList<FusedPoint>(4096)
+        for (iz in 0 until nz - 1) {
+            for (iy in 0 until ny - 1) {
+                for (ix in 0 until nx - 1) {
+                    val idx = volume.index(ix, iy, iz)
+                    val w0 = weights[idx]
+                    if (w0 <= 0f) continue
+                    val val0 = tsdf[idx]
+                    if (abs(val0) <= 0.55f) {
+                        surfacePoints.add(
+                            FusedPoint(
+                                position = Vec3(
+                                    minX + ix * effVoxel,
+                                    minY + iy * effVoxel,
+                                    minZ + iz * effVoxel
+                                ),
+                                color = colors[idx],
+                                weight = w0,
+                                confidence = min(1f, w0 / 2f)
+                            )
+                        )
+                    }
+                }
+            }
+        }
+
+        // Remove isolated sparse voxels (statistical outlier removal)
+        val cleanPoints = ArrayList<FusedPoint>(surfacePoints.size)
+        var removedOutliers = 0
+        if (surfacePoints.size < 40) {
+            cleanPoints.addAll(projectedPoints)
+        } else {
+            for (iz in 1 until nz - 1) {
+                for (iy in 1 until ny - 1) {
+                    for (ix in 1 until nx - 1) {
+                        val idx = volume.index(ix, iy, iz)
+                        val w0 = weights[idx]
+                        if (w0 <= 0f || abs(tsdf[idx]) > 0.55f) continue
+                        var neigh = 0
+                        for (dz in -1..1) {
+                            for (dy in -1..1) {
+                                for (dx in -1..1) {
+                                    if (dx == 0 && dy == 0 && dz == 0) continue
+                                    val nIdx = volume.index(ix + dx, iy + dy, iz + dz)
+                                    if (weights[nIdx] > 0f && abs(tsdf[nIdx]) <= 0.65f) neigh++
+                                }
+                            }
+                        }
+                        if (neigh >= 1) {
+                            cleanPoints.add(
+                                FusedPoint(
+                                    position = Vec3(minX + ix * effVoxel, minY + iy * effVoxel, minZ + iz * effVoxel),
+                                    color = colors[idx],
+                                    weight = w0,
+                                    confidence = min(1f, w0 / 2f)
+                                )
+                            )
+                        } else {
+                            // Clear isolated outlier voxel so Marching Cubes doesn't emit floating flecks
+                            tsdf[idx] = 1f
+                            weights[idx] = 0f
+                            removedOutliers++
+                        }
+                    }
+                }
             }
         }
 
         return DepthFusionResult(
             points = cleanPoints,
+            tsdfVolume = volume,
             rawProjectedCount = rawProjected,
             maskedEdgeCount = maskedEdge,
             removedOutliersCount = removedOutliers
         )
     }
 
-    private fun packVoxelKey(x: Int, y: Int, z: Int): Long {
-        val lx = (x + 1024).toLong() and 0xFFFFFL
-        val ly = (y + 1024).toLong() and 0xFFFFFL
-        val lz = (z + 1024).toLong() and 0xFFFFFL
-        return (lx shl 40) or (ly shl 20) or lz
-    }
-
-    private fun unpackX(key: Long): Int = ((key shr 40) and 0xFFFFFL).toInt() - 1024
-    private fun unpackY(key: Long): Int = ((key shr 20) and 0xFFFFFL).toInt() - 1024
-    private fun unpackZ(key: Long): Int = (key and 0xFFFFFL).toInt() - 1024
-
     companion object {
+        private const val MIN_AR_CORRESPONDENCES = 6
+
         /**
-         * Generates a metric DepthMap from a live camera bitmap or sensor-assisted sweep frame.
-         * Uses vertical perspective cues, edge gradient structure, and pose pitch to estimate floor/wall depths.
+         * Calibrates MiDaS relative inverse depth (`d_rel`) to metric depth (`depthMeters`) using
+         * ARCore's tracked 3D feature points and planes for the current frame.
+         * Returns null if fewer than [MIN_AR_CORRESPONDENCES] valid ARCore feature points project
+         * into the frame — skipping the frame instead of guessing scale.
          */
-        fun estimateDepthFromBitmap(
-            bitmap: Bitmap?,
+        fun calibrateRelativeDepthWithArCore(
+            relativeInverseDepth: FloatArray,
+            colorRgb: IntArray,
+            width: Int,
+            height: Int,
             pose: CameraPose,
-            scanType: ScanType,
-            targetWidth: Int = 48,
-            targetHeight: Int = 36
-        ): DepthMap {
-            val count = targetWidth * targetHeight
-            val depths = FloatArray(count)
-            val conf = FloatArray(count)
-            val colors = IntArray(count)
-
-            val scaled = bitmap?.let {
-                if (it.width == targetWidth && it.height == targetHeight) it
-                else Bitmap.createScaledBitmap(it, targetWidth, targetHeight, true)
-            }
-            val pixels = if (scaled != null) {
-                IntArray(count).also { scaled.getPixels(it, 0, targetWidth, 0, 0, targetWidth, targetHeight) }
-            } else null
-            if (scaled != null && scaled !== bitmap) scaled.recycle()
-
-            val pitchRad = Math.toRadians(pose.pitchDeg.toDouble()).toFloat()
-
-            for (y in 0 until targetHeight) {
-                val vNorm = (y.toFloat() / (targetHeight - 1)) * 2f - 1f // -1 top, +1 bottom
-                for (x in 0 until targetWidth) {
-                    val uNorm = (x.toFloat() / (targetWidth - 1)) * 2f - 1f
-                    val idx = y * targetWidth + x
-
-                    val rgb = pixels?.get(idx) ?: syntheticRoomColor(uNorm, vNorm, pose)
-                    colors[idx] = rgb
-                    val r = redOf(rgb)
-                    val g = greenOf(rgb)
-                    val b = blueOf(rgb)
-                    val luma = (77 * r + 150 * g + 29 * b) / 255f
-
-                    when (scanType) {
-                        ScanType.ROOM -> {
-                            // Perspective floor-wall-ceiling depth model calibrated by camera height ~1.4m
-                            val rayPitch = pitchRad - vNorm * 0.48f
-                            val rawDepth = if (rayPitch < -0.18f) {
-                                // Ray hits floor (y = 0 from camera y = 1.4m)
-                                val floorDist = (-pose.position.y / sin(rayPitch)).coerceIn(0.6f, 4.5f)
-                                floorDist
-                            } else if (rayPitch > 0.28f) {
-                                // Ray hits ceiling (y = 2.6m)
-                                ((2.6f - pose.position.y).coerceAtLeast(0.4f) / sin(rayPitch)).coerceIn(0.8f, 4.5f)
-                            } else {
-                                // Wall distance modulated by corner proximity & shading cue
-                                val cornerFactor = 1f + 0.18f * (1f - abs(uNorm))
-                                val shadingOffset = (0.5f - luma) * 0.35f
-                                (2.35f * cornerFactor + shadingOffset).coerceIn(0.9f, 4.2f)
-                            }
-                            depths[idx] = rawDepth
-                            conf[idx] = (0.78f - 0.12f * abs(uNorm) - 0.08f * abs(vNorm)).coerceIn(0.35f, 0.96f)
-                        }
-                        ScanType.OBJECT -> {
-                            val radial = sqrt(uNorm * uNorm + vNorm * vNorm)
-                            if (radial < 0.72f) {
-                                val sphereRelief = sqrt((0.72f * 0.72f - radial * radial).coerceAtLeast(0f))
-                                depths[idx] = (0.85f - sphereRelief * 0.32f + (0.5f - luma) * 0.08f).coerceIn(0.35f, 1.4f)
-                                conf[idx] = (0.92f - radial * 0.25f).coerceIn(0.4f, 0.98f)
-                            } else {
-                                depths[idx] = 2.5f
-                                conf[idx] = 0.08f // background masked out
-                            }
-                        }
-                        ScanType.FACE -> {
-                            val radial = sqrt(uNorm * uNorm * 1.3f + vNorm * vNorm)
-                            if (radial < 0.68f) {
-                                val relief = sqrt((0.68f * 0.68f - radial * radial).coerceAtLeast(0f))
-                                depths[idx] = (0.48f - relief * 0.14f).coerceIn(0.28f, 0.75f)
-                                conf[idx] = 0.94f
-                            } else {
-                                depths[idx] = 1.6f
-                                conf[idx] = 0.05f
-                            }
-                        }
-                    }
-                }
+            intrinsics: CameraIntrinsics,
+            arPoints: List<ArCorePointSample>
+        ): DepthMap? {
+            if (!pose.isArCoreTracked || arPoints.isEmpty() || relativeInverseDepth.size != width * height) {
+                return null
             }
 
-            return DepthMap(targetWidth, targetHeight, depths, conf, colors)
+            data class Corr(val rel: Float, val invZ: Float, val u: Int, val v: Int)
+            val corrs = ArrayList<Corr>(arPoints.size)
+
+            for (pt in arPoints) {
+                val pCam = worldToCamera(Vec3(pt.x, pt.y, pt.z), pose)
+                val z = -pCam.z
+                if (z < 0.22f || z > 8.0f) continue
+                val u = (intrinsics.fx * (pCam.x / z) + intrinsics.cx).roundToInt()
+                val v = (intrinsics.fy * (-pCam.y / z) + intrinsics.cy).roundToInt()
+                if (u !in 0 until width || v !in 0 until height) continue
+                val rel = relativeInverseDepth[v * width + u]
+                if (!rel.isFinite()) continue
+                corrs.add(Corr(rel, 1f / z, u, v))
+            }
+
+            if (corrs.size < MIN_AR_CORRESPONDENCES) {
+                return null
+            }
+
+            // Pass 1: Linear regression invZ = scale * rel + shift
+            val fit1 = fitLinearScaleShift(corrs.map { it.rel to it.invZ }) ?: return null
+            // Pass 2: Robust outlier rejection using median absolute residual
+            val residuals = corrs.map { abs((fit1.first * it.rel + fit1.second) - it.invZ) }.sorted()
+            val mad = residuals[residuals.size / 2].coerceAtLeast(0.03f)
+            val inliers = corrs.filter { abs((fit1.first * it.rel + fit1.second) - it.invZ) <= mad * 2.2f }
+            val fit = if (inliers.size >= MIN_AR_CORRESPONDENCES) {
+                fitLinearScaleShift(inliers.map { it.rel to it.invZ }) ?: fit1
+            } else {
+                fit1
+            }
+
+            val scale = fit.first
+            val shift = fit.second
+            if (!scale.isFinite() || !shift.isFinite() || scale <= 1e-6f) {
+                return null
+            }
+
+            val metricDepths = FloatArray(width * height)
+            val confidence = FloatArray(width * height)
+            for (i in relativeInverseDepth.indices) {
+                val invZ = (scale * relativeInverseDepth[i] + shift).coerceIn(1f / 12.0f, 1f / 0.20f)
+                metricDepths[i] = (1f / invZ).coerceIn(0.20f, 12.0f)
+                confidence[i] = 0.78f
+            }
+            // Boost confidence around verified ARCore anchor pixels
+            for (c in inliers) {
+                val idx = c.v * width + c.u
+                confidence[idx] = 0.96f
+            }
+
+            return DepthMap(
+                width = width,
+                height = height,
+                depthsMeters = metricDepths,
+                confidence = confidence,
+                colorRgb = colorRgb,
+                intrinsics = intrinsics,
+                scaleFactor = scale,
+                shiftFactor = shift,
+                arPointCorrespondences = inliers.size
+            )
         }
 
-        private fun syntheticRoomColor(uNorm: Float, vNorm: Float, pose: CameraPose): Int {
-            val yawPhase = ((pose.yawDeg % 360f) / 360f)
-            return when {
-                vNorm > 0.28f -> packArgb(122, 134, 146) // warm slate floor
-                vNorm < -0.35f -> packArgb(208, 216, 224) // light ceiling
-                else -> {
-                    val wallShift = (sin((yawPhase + uNorm * 0.25f) * 6.283f) * 18f).toInt()
-                    packArgb(
-                        (168 + wallShift).coerceIn(90, 225),
-                        (178 + wallShift).coerceIn(95, 230),
-                        (190 - wallShift / 2).coerceIn(100, 235)
-                    )
-                }
+        private fun fitLinearScaleShift(pairs: List<Pair<Float, Float>>): Pair<Float, Float>? {
+            if (pairs.size < 2) return null
+            var sumX = 0.0
+            var sumY = 0.0
+            for ((x, y) in pairs) {
+                sumX += x
+                sumY += y
             }
+            val meanX = sumX / pairs.size
+            val meanY = sumY / pairs.size
+            var cov = 0.0
+            var varX = 0.0
+            for ((x, y) in pairs) {
+                val dx = x - meanX
+                cov += dx * (y - meanY)
+                varX += dx * dx
+            }
+            if (varX < 1e-9 || cov <= 0.0) return null
+            val scale = (cov / varX).toFloat()
+            val shift = (meanY - scale * meanX).toFloat()
+            return scale to shift
+        }
+
+        fun cameraToWorld(pCam: Vec3, pose: CameraPose): Vec3 {
+            val rotated = rotateByQuaternion(pCam, pose.qx, pose.qy, pose.qz, pose.qw)
+            return rotated + pose.position
+        }
+
+        fun worldToCamera(pWorld: Vec3, pose: CameraPose): Vec3 {
+            val translated = pWorld - pose.position
+            // Inverse of unit quaternion is conjugate (-qx, -qy, -qz, qw)
+            return rotateByQuaternion(translated, -pose.qx, -pose.qy, -pose.qz, pose.qw)
+        }
+
+        private fun rotateByQuaternion(v: Vec3, qx: Float, qy: Float, qz: Float, qw: Float): Vec3 {
+            val uvx = qy * v.z - qz * v.y
+            val uvy = qz * v.x - qx * v.z
+            val uvz = qx * v.y - qy * v.x
+
+            val uuvx = qy * uvz - qz * uvy
+            val uuvy = qz * uvx - qx * uvz
+            val uuvz = qx * uvy - qy * uvx
+
+            val w2 = qw * 2f
+            return Vec3(
+                v.x + uvx * w2 + uuvx * 2f,
+                v.y + uvy * w2 + uuvy * 2f,
+                v.z + uvz * w2 + uuvz * 2f
+            )
         }
     }
 }

@@ -3,12 +3,13 @@ package com.example.viewmodel
 import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
-import android.graphics.BitmapFactory
-import android.net.Uri
 import androidx.core.content.FileProvider
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.capture.HybridKeyframeFilter
+import com.example.capture.MediaPipeFaceMeasurement
+import com.example.capture.MediaPipeFaceTracker
+import com.example.capture.MonocularDepthEstimator
 import com.example.capture.MultiViewCoverageReport
 import com.example.capture.PoseTracker
 import com.example.capture.QualityGuard
@@ -19,11 +20,11 @@ import com.example.exporters.MeshIntegrityReport
 import com.example.exporters.ObjExporter
 import com.example.exporters.PlyExporter
 import com.example.exporters.StlExporter
+import com.example.model.ArTrackingStatus
 import com.example.model.CameraPose
 import com.example.model.CaptureMode
 import com.example.model.CapturedFrame
 import com.example.model.DebugLogEntry
-import com.example.model.DepthMap
 import com.example.model.DetectedObjectBounds
 import com.example.model.ExportFormat
 import com.example.model.FaceBlendshapes
@@ -31,7 +32,6 @@ import com.example.model.FaceLandmarkSample
 import com.example.model.FrameQualityReport
 import com.example.model.ScanSession
 import com.example.model.ScanType
-import com.example.model.Vec3
 import com.example.model.ViewportRenderMode
 import com.example.reconstruction.DepthFuser
 import com.example.reconstruction.FaceRigEngine
@@ -39,6 +39,7 @@ import com.example.reconstruction.MeshBuilder
 import com.example.reconstruction.PipelineProgress
 import com.example.reconstruction.RoomPipeline
 import com.example.storage.SessionStore
+import com.example.ui.components.ArCoreCapturedSample
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -51,9 +52,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.util.UUID
-import kotlin.math.abs
-import kotlin.math.cos
-import kotlin.math.sin
+import java.util.concurrent.atomic.AtomicBoolean
 
 enum class AppTab(val route: String, val labelEn: String, val labelAr: String) {
     ROOM("room", "Room", "غرفة"),
@@ -66,12 +65,14 @@ data class ScannerUiState(
     val activeTab: AppTab = AppTab.ROOM,
     val activeSession: ScanSession? = null,
     val savedSessions: List<ScanSession> = emptyList(),
+    val depthSourceLabel: String = "AI depth + ARCore scale",
+    val midasAccelerator: String = "Loading…",
     val liveQuality: FrameQualityReport = FrameQualityReport(
-        sharpnessScore = 64f,
+        sharpnessScore = 0f,
         isBlurry = false,
-        meanLuminance = 132f,
+        meanLuminance = 0f,
         isPoorLighting = false,
-        specularRatio = 0.02f,
+        specularRatio = 0f,
         warningMessage = null
     ),
     val coverageReport: MultiViewCoverageReport = MultiViewCoverageReport(
@@ -93,6 +94,7 @@ data class ScannerUiState(
     val sculptBrushActive: Boolean = false,
     val faceBlendshapes: FaceBlendshapes = FaceBlendshapes(),
     val faceLandmarkSample: FaceLandmarkSample? = null,
+    val lastFaceMeasurement: MediaPipeFaceMeasurement? = null,
     val lastExportMessage: String? = null,
     val lastExportedFile: File? = null,
     val lastExportFormat: ExportFormat? = null,
@@ -108,6 +110,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val depthFuser = DepthFuser()
     private val meshBuilder = MeshBuilder()
     private val faceRigEngine = FaceRigEngine(meshBuilder)
+    private val monocularDepthEstimator = MonocularDepthEstimator(application)
+    private val mediaPipeFaceTracker = MediaPipeFaceTracker(application)
+
     private val roomPipeline = RoomPipeline(
         sessionStore = sessionStore,
         qualityGuard = qualityGuard,
@@ -116,7 +121,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         meshBuilder = meshBuilder
     )
 
-    val poseTracker = PoseTracker(application)
+    val poseTracker = PoseTracker()
     val pipelineProgress: StateFlow<PipelineProgress> = roomPipeline.progress
 
     private val _uiState = MutableStateFlow(ScannerUiState())
@@ -125,10 +130,32 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     private val cellDistinctViewpoints = mutableMapOf<Int, MutableSet<String>>()
     private var buildJob: Job? = null
     private var hybridBurstJob: Job? = null
+    private val faceInferenceBusy = AtomicBoolean(false)
+    private val depthCaptureBusy = AtomicBoolean(false)
 
     init {
-        poseTracker.start()
         loadInitialState()
+        preloadDepthModel()
+    }
+
+    fun isLowRamDevice(): Boolean {
+        val rt = Runtime.getRuntime()
+        val freeMb = (rt.maxMemory() - (rt.totalMemory() - rt.freeMemory())) / (1024L * 1024L)
+        return freeMb < 96L
+    }
+
+    private fun preloadDepthModel() {
+        viewModelScope.launch {
+            runCatching { monocularDepthEstimator.preload() }
+                .onSuccess { accel ->
+                    _uiState.update { it.copy(midasAccelerator = accel) }
+                    appendLog("DepthModel", "MiDaS small ready ($accel, bundled offline)")
+                }
+                .onFailure { err ->
+                    _uiState.update { it.copy(midasAccelerator = "Unavailable") }
+                    appendLog("DepthModel", "MiDaS load failed: ${err.message}", isWarning = true)
+                }
+        }
     }
 
     private fun loadInitialState() {
@@ -141,10 +168,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
             val updatedSessions = sessionStore.loadAllSessions()
             restoreGridViewpoints(currentRoom)
-            val faceSample = faceRigEngine.analyzeAndNormalizeFace(
-                poseTracker.pose.value,
-                _uiState.value.faceBlendshapes
-            )
             _uiState.update {
                 it.copy(
                     activeSession = currentRoom,
@@ -153,7 +176,16 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         currentRoom.frames,
                         currentRoom.multiViewGridCounts
                     ),
-                    faceLandmarkSample = faceSample
+                    faceLandmarkSample = FaceLandmarkSample(
+                        fixedAnchors = emptyList(),
+                        movablePoints = emptyList(),
+                        normalizedHeadYawDeg = 0f,
+                        normalizedHeadPitchDeg = 0f,
+                        normalizedHeadRollDeg = 0f,
+                        landmarkCount = 0,
+                        isMediaPipeMeasured = false,
+                        statusText = "Point front camera at face for MediaPipe measurement"
+                    )
                 )
             }
             appendLog("Init", "Loaded ${updatedSessions.size} saved session(s). Auto-save active.")
@@ -178,9 +210,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 }
                 restoreGridViewpoints(session)
                 val all = sessionStore.loadAllSessions()
-                val faceMesh = if (targetType == ScanType.FACE) {
-                    meshBuilder.buildRiggedFaceMesh("Face_Rig", _uiState.value.faceBlendshapes)
-                } else _uiState.value.activeMesh
                 _uiState.update {
                     it.copy(
                         activeSession = session,
@@ -188,8 +217,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         coverageReport = qualityGuard.checkMultiViewCoverage(
                             session.frames,
                             session.multiViewGridCounts
-                        ),
-                        activeMesh = if (targetType == ScanType.FACE) faceMesh else it.activeMesh
+                        )
                     )
                 }
             }
@@ -209,9 +237,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     savedSessions = all,
                     coverageReport = qualityGuard.checkMultiViewCoverage(emptyList(), emptyMap()),
                     statusBanner = "Started new ${scanType.labelEn} scan session",
-                    activeMesh = if (scanType == ScanType.FACE) {
-                        meshBuilder.buildRiggedFaceMesh("Face_Rig", it.faceBlendshapes)
-                    } else null
+                    activeMesh = null,
+                    meshIntegrity = null,
+                    detectedObjectBounds = null
                 )
             }
             appendLog("Session", "Created new ${scanType.name} session ${fresh.sessionId.take(8)}")
@@ -272,6 +300,10 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
 
     fun toggleDomeLock() {
         val current = _uiState.value.activeSession ?: return
+        if (!current.domeLocked && poseTracker.trackingStatus.value != ArTrackingStatus.TRACKING) {
+            _uiState.update { it.copy(statusBanner = "Cannot lock dome: ARCore tracking not active") }
+            return
+        }
         val nextLocked = !current.domeLocked
         val anchor = if (nextLocked) poseTracker.pose.value else null
         val updated = current.copy(
@@ -292,15 +324,34 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(liveQuality = report) }
     }
 
-    fun captureSingleFrame(bitmap: Bitmap? = null) {
+    fun onArCoreCaptureRejected(reason: String) {
+        _uiState.update { it.copy(statusBanner = reason) }
+        appendLog("ARCore", reason, isWarning = true)
+    }
+
+    fun onArCoreSampleCaptured(sample: ArCoreCapturedSample) {
+        if (!depthCaptureBusy.compareAndSet(false, true)) {
+            sample.bitmap.recycle()
+            return
+        }
+        val isBurst = _uiState.value.isHybridStreaming
         viewModelScope.launch {
-            ingestCapturedSample(bitmap, isHybridBurst = false)
+            try {
+                ingestRealArCoreSample(sample, isBurst)
+            } finally {
+                if (!sample.bitmap.isRecycled) sample.bitmap.recycle()
+                depthCaptureBusy.set(false)
+            }
         }
     }
 
-    fun toggleHybridBurst(bitmapProvider: () -> Bitmap? = { null }) {
+    fun toggleHybridBurst(requestArCoreCapture: () -> Unit) {
         if (_uiState.value.isHybridStreaming) {
             stopHybridBurst()
+            return
+        }
+        if (poseTracker.trackingStatus.value != ArTrackingStatus.TRACKING) {
+            _uiState.update { it.copy(statusBanner = "Hybrid capture paused: ARCore tracking not active") }
             return
         }
         val session = _uiState.value.activeSession ?: return
@@ -308,19 +359,24 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             setCaptureMode(CaptureMode.HYBRID)
         }
         _uiState.update {
-            it.copy(isHybridStreaming = true, statusBanner = "Hybrid capture active — sweep slowly")
+            it.copy(isHybridStreaming = true, statusBanner = "Hybrid capture active — sweep smoothly")
         }
         hybridBurstJob = viewModelScope.launch {
-            var step = 0
-            while (isActive) {
-                ingestCapturedSample(bitmapProvider(), isHybridBurst = true)
-                step++
-                // Gently advance pose fallback only if device has no rotation sensor
-                if (!poseTracker.sensorsAvailable.value) {
-                    poseTracker.nudgePose(deltaYawDeg = 16f, deltaPitchDeg = if (step % 2 == 0) 6f else -6f)
+            var count = 0
+            while (isActive && count < 20) {
+                if (poseTracker.trackingStatus.value != ArTrackingStatus.TRACKING) {
+                    _uiState.update {
+                        it.copy(
+                            isHybridStreaming = false,
+                            statusBanner = "Hybrid capture paused: ARCore tracking lost"
+                        )
+                    }
+                    appendLog("HybridSweep", "Paused capture because ARCore tracking was lost", isWarning = true)
+                    break
                 }
-                delay(650L)
-                if (step >= 12) break
+                requestArCoreCapture()
+                count++
+                delay(700L)
             }
             _uiState.update { it.copy(isHybridStreaming = false) }
         }
@@ -332,43 +388,15 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         _uiState.update { it.copy(isHybridStreaming = false) }
     }
 
-    /**
-     * Captures a multi-angle Room sweep automatically (for quick testing / camera-less devices)
-     * using real sensor/simulated viewpoint poses and real DepthFuser/FloorPlaneDetector geometry.
-     */
-    fun captureGuidedRoomSweep() {
-        viewModelScope.launch {
-            val session = _uiState.value.activeSession ?: createNewSessionObject(ScanType.ROOM)
-            _uiState.update { it.copy(statusBanner = "Capturing multi-view room sweep...") }
-            val angles = listOf(
-                0f to -14f, 28f to -12f, 56f to -16f, 84f to -10f,
-                112f to -15f, 140f to -12f, 18f to 4f, 48f to 6f,
-                78f to 4f, 108f to 6f
-            )
-            for ((idx, pair) in angles.withIndex()) {
-                val (yaw, pitch) = pair
-                val rad = Math.toRadians(yaw.toDouble()).toFloat()
-                val pose = CameraPose(
-                    position = Vec3(sin(rad) * 0.35f, 1.42f, -cos(rad) * 0.35f),
-                    yawDeg = yaw,
-                    pitchDeg = pitch,
-                    rollDeg = 0f,
-                    timestampMs = System.currentTimeMillis() + idx * 120L
-                )
-                savePoseAndSyntheticOrBitmapFrame(session.scanType, pose, null, CaptureMode.HYBRID)
-            }
-            appendLog("RoomSweep", "Captured 10 multi-angle keyframes across floor & wall zones")
-        }
-    }
-
-    private suspend fun ingestCapturedSample(bitmap: Bitmap?, isHybridBurst: Boolean) {
+    private suspend fun ingestRealArCoreSample(sample: ArCoreCapturedSample, isHybridBurst: Boolean) {
         val session = _uiState.value.activeSession ?: return
-        val pose = poseTracker.pose.value
-        val quality = if (bitmap != null) {
-            withContext(Dispatchers.Default) { qualityGuard.evaluateBitmap(bitmap) }
-        } else {
-            _uiState.value.liveQuality
+        val pose = sample.pose
+        if (!pose.isArCoreTracked) {
+            _uiState.update { it.copy(statusBanner = "Skipped frame: ARCore pose not tracked") }
+            return
         }
+
+        val quality = withContext(Dispatchers.Default) { qualityGuard.evaluateBitmap(sample.bitmap) }
 
         if (isHybridBurst) {
             val (accepted, reason) = keyframeFilter.shouldAcceptLiveSample(
@@ -384,36 +412,55 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             }
         } else if (quality.isBlurry) {
             _uiState.update {
-                it.copy(statusBanner = "Warning: Frame appears blurry (${quality.sharpnessScore.toInt()}). Recapture recommended.")
+                it.copy(statusBanner = "Warning: Blurry frame (${quality.sharpnessScore.toInt()}) — recapture recommended")
             }
-            appendLog("QualityGuard", "Motion blur warning on manual photo", isWarning = true)
+            appendLog("QualityGuard", "Motion blur warning on capture", isWarning = true)
         }
 
-        savePoseAndSyntheticOrBitmapFrame(session.scanType, pose, bitmap, session.captureMode)
-    }
+        val lowRam = isLowRamDevice()
+        val pred = runCatching {
+            monocularDepthEstimator.estimateRelativeInverseDepth(
+                bitmap = sample.bitmap,
+                outWidth = sample.intrinsics.width,
+                outHeight = sample.intrinsics.height,
+                lowRamMode = lowRam
+            )
+        }.onFailure { err ->
+            appendLog("MiDaS", "Inference error: ${err.message}", isWarning = true)
+            _uiState.update { it.copy(statusBanner = "Depth model error: ${err.message}") }
+        }.getOrNull() ?: return
 
-    private suspend fun savePoseAndSyntheticOrBitmapFrame(
-        scanType: ScanType,
-        pose: CameraPose,
-        bitmap: Bitmap?,
-        captureMode: CaptureMode
-    ) {
-        val session = _uiState.value.activeSession ?: return
-        val frameId = "f_${System.currentTimeMillis()}_${session.frames.size}"
-        val depthFileName = "$frameId.depth"
+        val calibratedDepth = withContext(Dispatchers.Default) {
+            DepthFuser.calibrateRelativeDepthWithArCore(
+                relativeInverseDepth = pred.relativeInverseDepth,
+                colorRgb = pred.colorRgb,
+                width = pred.width,
+                height = pred.height,
+                pose = pose,
+                intrinsics = sample.intrinsics,
+                arPoints = sample.arPoints
+            )
+        }
+
+        if (calibratedDepth == null) {
+            val msg = "Skipped frame: insufficient ARCore point correspondences (<6) for metric scale"
+            _uiState.update { it.copy(statusBanner = msg) }
+            appendLog("ScaleCalib", msg, isWarning = true)
+            return
+        }
 
         val (finalDepth, specularCleanedCount) = withContext(Dispatchers.Default) {
-            val rawDepth = DepthFuser.estimateDepthFromBitmap(bitmap, pose, scanType)
             if (session.specularCleanupEnabled) {
-                SpecularCleaner.cleanDepthMap(rawDepth)
+                SpecularCleaner.cleanDepthMap(calibratedDepth)
             } else {
-                rawDepth to 0
+                calibratedDepth to 0
             }
         }
 
+        val frameId = "f_${System.currentTimeMillis()}_${session.frames.size}"
+        val depthFileName = "$frameId.depth"
         sessionStore.saveDepthMap(session.sessionId, depthFileName, finalDepth)
 
-        // Compute covered AR grid cells (6x4 = 24 cells) from camera yaw & pitch
         val coveredCells = computeVisibleGridCells(pose)
         val viewpointSig = "${(pose.yawDeg / 16f).toInt()}_${(pose.pitchDeg / 14f).toInt()}"
         val updatedGridCounts = session.multiViewGridCounts.toMutableMap()
@@ -426,9 +473,9 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         val frame = CapturedFrame(
             id = frameId,
             timestampMs = System.currentTimeMillis(),
-            captureMode = captureMode,
+            captureMode = if (isHybridBurst) CaptureMode.HYBRID else session.captureMode,
             pose = pose,
-            quality = _uiState.value.liveQuality,
+            quality = quality,
             specularCleaned = session.specularCleanupEnabled,
             depthWidth = finalDepth.width,
             depthHeight = finalDepth.height,
@@ -450,134 +497,96 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 activeSession = updatedSession,
                 savedSessions = all,
                 coverageReport = cov,
-                statusBanner = if (specularCleanedCount > 0)
-                    "Saved keyframe (${updatedSession.frames.size}) · Cleaned $specularCleanedCount glossy px"
-                else
-                    "Saved keyframe (${updatedSession.frames.size}) · ${cov.verifiedTwoViewCells} green zones"
+                midasAccelerator = pred.acceleratorUsed,
+                statusBanner = "Saved keyframe #${updatedSession.frames.size} · Calibrated via ${finalDepth.arPointCorrespondences} ARCore pts" +
+                    if (specularCleanedCount > 0) " · Cleaned $specularCleanedCount glossy px" else ""
             )
         }
+        appendLog(
+            "Capture",
+            "Frame ${updatedSession.frames.size}: MiDaS(${pred.acceleratorUsed}) + ${finalDepth.arPointCorrespondences} ARCore pts " +
+                "(scale=${"%.2f".format(finalDepth.scaleFactor)}, shift=${"%.2f".format(finalDepth.shiftFactor)})"
+        )
     }
 
     /**
-     * Gallery Photo Object Scanning: decodes picked photos via zero-permission Photo Picker URIs,
-     * scores sharpness, runs specular cleanup, fuses depths across virtual turntable poses, and builds GLB mesh.
+     * Feeds live front-camera frames to MediaPipe Face Landmarker off the main thread.
      */
-    fun scanObjectFromGalleryPhotos(uris: List<Uri>) {
-        if (uris.isEmpty()) return
+    fun onFaceAnalysisBitmap(bitmap: Bitmap) {
+        if (_uiState.value.activeTab != AppTab.FACE) {
+            bitmap.recycle()
+            return
+        }
+        if (!faceInferenceBusy.compareAndSet(false, true)) {
+            bitmap.recycle()
+            return
+        }
         viewModelScope.launch {
-            _uiState.update { it.copy(statusBanner = "Processing ${uris.size} gallery photo(s)...") }
-            val bitmaps = withContext(Dispatchers.IO) {
-                uris.take(8).mapNotNull { uri -> decodeSampledBitmap(uri, 256) }
-            }
-            if (bitmaps.isEmpty()) {
-                _uiState.update { it.copy(statusBanner = "Could not decode selected gallery images") }
-                return@launch
-            }
-
-            val objectSession = createNewSessionObject(ScanType.OBJECT).copy(
-                title = "Gallery Object (${bitmaps.size} photos)"
-            )
-            sessionStore.saveSession(objectSession)
-            _uiState.update { it.copy(activeSession = objectSession) }
-
-            val pairs = mutableListOf<Pair<CameraPose, DepthMap>>()
-            var droppedBlurry = 0
-            for (i in bitmaps.indices) {
-                val bmp = bitmaps[i]
-                val quality = qualityGuard.evaluateBitmap(bmp)
-                if (quality.isBlurry && bitmaps.size > 2) {
-                    droppedBlurry++
+            try {
+                val measurement = mediaPipeFaceTracker.detect(bitmap)
+                if (measurement == null) {
+                    _uiState.update { state ->
+                        state.copy(
+                            faceLandmarkSample = FaceLandmarkSample(
+                                fixedAnchors = emptyList(),
+                                movablePoints = emptyList(),
+                                normalizedHeadYawDeg = 0f,
+                                normalizedHeadPitchDeg = 0f,
+                                normalizedHeadRollDeg = 0f,
+                                landmarkCount = 0,
+                                isMediaPipeMeasured = false,
+                                statusText = "No face detected in camera frame"
+                            )
+                        )
+                    }
+                } else {
+                    val rigResult = withContext(Dispatchers.Default) {
+                        faceRigEngine.buildFromMeasurement(measurement)
+                    }
+                    _uiState.update { state ->
+                        state.copy(
+                            faceBlendshapes = measurement.blendshapes,
+                            faceLandmarkSample = rigResult.sample,
+                            lastFaceMeasurement = measurement,
+                            activeMesh = rigResult.mesh,
+                            meshIntegrity = rigResult.mesh.validateIntegrity()
+                        )
+                    }
                 }
-                val angle = (i.toFloat() / bitmaps.size) * 360f
-                val rad = Math.toRadians(angle.toDouble()).toFloat()
-                val pose = CameraPose(
-                    position = Vec3(sin(rad) * 0.85f, 0.25f, cos(rad) * 0.85f),
-                    yawDeg = angle,
-                    pitchDeg = -10f
-                )
-                val rawDepth = DepthFuser.estimateDepthFromBitmap(bmp, pose, ScanType.OBJECT)
-                val (cleaned, _) = SpecularCleaner.cleanDepthMap(rawDepth)
-                pairs.add(pose to cleaned)
-
-                val depthName = "gal_$i.depth"
-                sessionStore.saveDepthMap(objectSession.sessionId, depthName, cleaned)
+            } finally {
+                if (!bitmap.isRecycled) bitmap.recycle()
+                faceInferenceBusy.set(false)
             }
-
-            val fusion = withContext(Dispatchers.Default) {
-                depthFuser.fuseFrames(pairs, voxelSizeMeters = 0.02f)
-            }
-            val (mesh, bounds) = withContext(Dispatchers.Default) {
-                meshBuilder.buildObjectMesh("Gallery_Object", fusion.points)
-            }
-            val integrity = mesh.validateIntegrity()
-
-            val updatedSession = objectSession.copy(
-                updatedAtMs = System.currentTimeMillis()
-            )
-            sessionStore.saveSession(updatedSession)
-
-            _uiState.update {
-                it.copy(
-                    activeSession = updatedSession,
-                    savedSessions = sessionStore.loadAllSessions(),
-                    activeMesh = mesh,
-                    meshIntegrity = integrity,
-                    detectedObjectBounds = bounds,
-                    activeTab = AppTab.VIEWER,
-                    statusBanner = "Gallery 3D object built (${bitmaps.size} photos, $droppedBlurry blurry skipped)"
-                )
-            }
-            appendLog(
-                "GalleryScan",
-                "Reconstructed ${mesh.triangleCount} tris from ${bitmaps.size} gallery images; est. ${bounds.label}"
-            )
         }
     }
 
-    fun updateFaceBlendshapes(updated: FaceBlendshapes) {
-        val sample = faceRigEngine.analyzeAndNormalizeFace(poseTracker.pose.value, updated)
-        val faceMesh = meshBuilder.buildRiggedFaceMesh("Face_Rig", updated)
-        _uiState.update {
-            it.copy(
-                faceBlendshapes = updated,
-                faceLandmarkSample = sample,
-                activeMesh = faceMesh,
-                meshIntegrity = faceMesh.validateIntegrity()
-            )
+    fun inspectCurrentFaceMeshInViewer() {
+        val measurement = _uiState.value.lastFaceMeasurement ?: run {
+            _uiState.update { it.copy(statusBanner = "Hold face in front camera for MediaPipe measurement first") }
+            return
         }
-    }
-
-    fun captureFaceExpressionSample() {
-        val quality = _uiState.value.liveQuality
-        val fitted = faceRigEngine.captureExpressionFromLuma(
-            centerLuma = quality.meanLuminance,
-            mouthRegionContrast = ((quality.sharpnessScore / 110f)).coerceIn(0.1f, 0.8f),
-            browRegionContrast = (0.35f + quality.specularRatio).coerceIn(0.1f, 0.7f)
-        )
-        updateFaceBlendshapes(fitted)
-        appendLog("FaceRig", "Captured pose-normalized expression (jaw=${"%.2f".format(fitted.jawOpen)}, smile=${"%.2f".format(fitted.mouthSmileLeft)})")
-        _uiState.update { it.copy(statusBanner = "Captured normalized expression rig") }
-    }
-
-    fun generateAiCharacterFromPhotos(uris: List<Uri>) {
-        if (uris.isEmpty()) return
         viewModelScope.launch {
-            val bitmaps = withContext(Dispatchers.IO) {
-                uris.take(2).mapNotNull { decodeSampledBitmap(it, 256) }
+            val rigResult = withContext(Dispatchers.Default) {
+                faceRigEngine.buildFromMeasurement(measurement)
             }
-            val mesh = withContext(Dispatchers.Default) {
-                faceRigEngine.generateCharacterFromPhotos(bitmaps, _uiState.value.faceBlendshapes)
-            }
-            val integrity = mesh.validateIntegrity()
+            val integrity = rigResult.mesh.validateIntegrity()
             _uiState.update {
                 it.copy(
-                    activeMesh = mesh,
+                    activeMesh = rigResult.mesh,
                     meshIntegrity = integrity,
+                    detectedObjectBounds = DetectedObjectBounds(
+                        label = "MediaPipe Face Landmark Mesh (normalized unit space, non-metric)",
+                        widthMeters = rigResult.mesh.computeBounds().widthMeters,
+                        heightMeters = rigResult.mesh.computeBounds().heightMeters,
+                        depthMeters = rigResult.mesh.computeBounds().depthMeters,
+                        volumeLiters = 0f,
+                        confidence = 1f
+                    ),
                     activeTab = AppTab.VIEWER,
-                    statusBanner = "Generated 3D character prototype from ${bitmaps.size} photo(s)"
+                    statusBanner = "Loaded measured MediaPipe mesh (${rigResult.sample.landmarkCount} landmarks, ${rigResult.mesh.triangleCount} tris)"
                 )
             }
-            appendLog("CharProto", "Built 1-2 photo 3D character (${mesh.vertexCount} verts, ${mesh.triangleCount} tris)")
+            appendLog("FaceRig", "Loaded MediaPipe landmark mesh (${rigResult.mesh.vertexCount}v, ${rigResult.mesh.triangleCount}t)")
         }
     }
 
@@ -587,27 +596,29 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     fun build3DRoom() {
         val session = _uiState.value.activeSession ?: return
         if (buildJob?.isActive == true) return
+        if (session.frames.isEmpty()) {
+            _uiState.update {
+                it.copy(statusBanner = "No captured keyframes yet. Capture real ARCore-tracked frames first.")
+            }
+            appendLog("Pipeline", "Cannot build: 0 ARCore keyframes captured", isWarning = true)
+            return
+        }
 
         buildJob = viewModelScope.launch {
             try {
-                // If user has 0 frames yet, automatically capture a quick baseline sweep first so Build never dead-ends
-                if (session.frames.isEmpty()) {
-                    captureGuidedRoomSweep()
-                }
-                val latestSession = _uiState.value.activeSession ?: session
                 val output = roomPipeline.runBuild(
-                    session = latestSession,
+                    session = session,
                     smoothWallAiBoost = _uiState.value.aiSmoothWallBoost,
                     onLog = { msg -> appendLog("Pipeline", msg) }
                 )
-                val updated = latestSession.copy(
+                val updated = session.copy(
                     lastBuiltMeshStats = output.summary,
                     updatedAtMs = System.currentTimeMillis()
                 )
                 sessionStore.saveSession(updated)
                 val bounds = output.mesh.computeBounds()
                 val objBounds = DetectedObjectBounds(
-                    label = if (updated.scanType == ScanType.ROOM) "Structural Room Shell" else "Reconstructed 3D Asset",
+                    label = if (updated.scanType == ScanType.ROOM) "ARCore-Scaled Structural Room Shell" else "ARCore-Scaled 3D Object Mesh",
                     widthMeters = bounds.widthMeters,
                     heightMeters = bounds.heightMeters,
                     depthMeters = bounds.depthMeters,
@@ -622,7 +633,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         activeMesh = output.mesh,
                         meshIntegrity = output.mesh.validateIntegrity(),
                         detectedObjectBounds = objBounds,
-                        statusBanner = "3D Mesh built: ${output.summary.triangleCount} tris · Floor Y=0 · ${output.summary.detectedWallPlanes} wall planes"
+                        statusBanner = "Built ${output.summary.triangleCount} tris · ${output.summary.framesUsed} frames · ${output.summary.holesFilled} holes filled"
                     )
                 }
             } catch (e: Exception) {
@@ -656,9 +667,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         }
     }
 
-    /**
-     * Interactive fast sculpt-style vertex push along surface normal at normalized screen tap.
-     */
     fun applySculptPoke(normX: Float, normY: Float, pushMeters: Float = 0.045f) {
         val mesh = _uiState.value.activeMesh ?: return
         val newPos = mesh.positions.copyOf()
@@ -731,7 +739,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 it.copy(
                     lastExportedFile = outFile,
                     lastExportFormat = format,
-                    lastExportMessage = "Exported ${format.label}: ${outFile.name} (${"%.1f".format(sizeKb)} KB · metric meters)"
+                    lastExportMessage = "Exported ${format.label}: ${outFile.name} (${"%.1f".format(sizeKb)} KB)"
                 )
             }
             appendLog("Export", "Wrote ${format.label} -> ${outFile.name} (${outFile.length()} bytes)")
@@ -775,7 +783,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                 cellDistinctViewpoints.getOrPut(c) { mutableSetOf() }.add(sig)
             }
         }
-        // Ensure persisted counts are reflected even if loaded from disk
         session.multiViewGridCounts.forEach { (cell, count) ->
             val set = cellDistinctViewpoints.getOrPut(cell) { mutableSetOf() }
             while (set.size < count) {
@@ -785,7 +792,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     private fun computeVisibleGridCells(pose: CameraPose): List<Int> {
-        // Map yaw (0..360 -> 6 columns) and pitch (-45..45 -> 4 rows) into 2x2 patch of 24-cell AR grid
         val normYaw = ((pose.yawDeg % 360f) + 360f) % 360f
         val centerCol = ((normYaw / 360f) * 6f).toInt().coerceIn(0, 5)
         val normPitch = ((pose.pitchDeg + 45f) / 90f).coerceIn(0f, 0.99f)
@@ -821,20 +827,6 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
         )
     }
 
-    private fun decodeSampledBitmap(uri: Uri, maxDim: Int): Bitmap? {
-        val resolver = getApplication<Application>().contentResolver
-        return runCatching {
-            val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, opts) }
-            var sample = 1
-            while (opts.outWidth / sample > maxDim * 2 || opts.outHeight / sample > maxDim * 2) {
-                sample *= 2
-            }
-            val decodeOpts = BitmapFactory.Options().apply { inSampleSize = sample }
-            resolver.openInputStream(uri)?.use { BitmapFactory.decodeStream(it, null, decodeOpts) }
-        }.getOrNull()
-    }
-
     private fun appendLog(tag: String, msg: String, isWarning: Boolean = false) {
         _uiState.update { state ->
             val next = (state.debugLogs + DebugLogEntry(System.currentTimeMillis(), tag, msg, isWarning))
@@ -844,7 +836,8 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     override fun onCleared() {
-        poseTracker.stop()
+        monocularDepthEstimator.close()
+        mediaPipeFaceTracker.close()
         super.onCleared()
     }
 }

@@ -32,7 +32,14 @@ enum class ViewportRenderMode(val label: String) {
     WIREFRAME("Wireframe"),
     SCULPT_CLAY("Sculpt Clay"),
     DEPTH_HEAT("Depth"),
-    AI_ENHANCED("AI Studio")
+    STUDIO("Studio Light")
+}
+
+enum class ArTrackingStatus(val label: String) {
+    TRACKING("ARCore Tracking"),
+    INITIALIZING("Initializing Tracking…"),
+    PAUSED_LOST("Tracking Lost — Capture Paused"),
+    UNAVAILABLE("ARCore Unavailable")
 }
 
 data class Vec2(val x: Float, val y: Float)
@@ -51,7 +58,7 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
         x * other.y - y * other.x
     )
 
-    fun lengthSquared(): Float = x * x + y * y + z * y * 0f + z * z
+    fun lengthSquared(): Float = x * x + y * y + z * z
 
     fun length(): Float = sqrt(x * x + y * y + z * z)
 
@@ -61,17 +68,20 @@ data class Vec3(val x: Float, val y: Float, val z: Float) {
     }
 }
 
-data class ColorRgb(val r: Float, val g: Float, val b: Float)
-
 /**
- * Metric camera pose in unified world coordinate system (meters, Y-up).
- * [yawDeg], [pitchDeg], [rollDeg] store Euler orientation; [position] stores world translation.
+ * Camera pose in world coordinates (metres, Y-up) from ARCore motion tracking.
+ * Orientation is stored as unit quaternion [qx, qy, qz, qw] plus Euler angles for UI/grid indexing.
  */
 data class CameraPose(
-    val position: Vec3 = Vec3(0f, 1.4f, 0f),
+    val position: Vec3 = Vec3(0f, 0f, 0f),
+    val qx: Float = 0f,
+    val qy: Float = 0f,
+    val qz: Float = 0f,
+    val qw: Float = 1f,
     val yawDeg: Float = 0f,
     val pitchDeg: Float = 0f,
     val rollDeg: Float = 0f,
+    val isArCoreTracked: Boolean = false,
     val timestampMs: Long = System.currentTimeMillis()
 )
 
@@ -84,12 +94,23 @@ data class CameraIntrinsics(
     val cy: Float = height * 0.5f
 )
 
+data class ArCorePointSample(
+    val x: Float,
+    val y: Float,
+    val z: Float,
+    val confidence: Float
+)
+
 data class DepthMap(
     val width: Int,
     val height: Int,
     val depthsMeters: FloatArray,
     val confidence: FloatArray,
-    val colorRgb: IntArray
+    val colorRgb: IntArray,
+    val intrinsics: CameraIntrinsics = CameraIntrinsics(width, height),
+    val scaleFactor: Float = 1f,
+    val shiftFactor: Float = 0f,
+    val arPointCorrespondences: Int = 0
 ) {
     override fun equals(other: Any?): Boolean {
         if (this === other) return true
@@ -155,7 +176,11 @@ data class MeshSummary(
     val floorAlignedAtYZero: Boolean,
     val detectedWallPlanes: Int,
     val normalConsistencyRatio: Float,
-    val buildDurationMs: Long
+    val buildDurationMs: Long,
+    val framesUsed: Int = 0,
+    val coveragePercent: Int = 0,
+    val holesFilled: Int = 0,
+    val depthSource: String = "AI depth + ARCore scale"
 )
 
 data class DetectedObjectBounds(
@@ -186,7 +211,9 @@ data class FaceLandmarkSample(
     val normalizedHeadYawDeg: Float,
     val normalizedHeadPitchDeg: Float,
     val normalizedHeadRollDeg: Float,
-    val expressionQualityScore: Float
+    val landmarkCount: Int = 0,
+    val isMediaPipeMeasured: Boolean = false,
+    val statusText: String = "Awaiting face in camera view"
 )
 
 data class DebugLogEntry(

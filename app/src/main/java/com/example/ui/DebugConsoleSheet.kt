@@ -19,6 +19,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
+import com.example.model.ArTrackingStatus
 import com.example.model.CameraPose
 import com.example.model.DebugLogEntry
 import com.example.viewmodel.ScannerUiState
@@ -31,6 +32,8 @@ import java.util.Locale
 fun DebugConsoleSheet(
     uiState: ScannerUiState,
     pose: CameraPose,
+    trackingStatus: ArTrackingStatus,
+    pointCloudCount: Int,
     onDismiss: () -> Unit
 ) {
     val rt = Runtime.getRuntime()
@@ -57,14 +60,14 @@ fun DebugConsoleSheet(
                 color = MaterialTheme.colorScheme.surfaceContainerHigh,
                 shape = MaterialTheme.shapes.small
             ) {
-                Column(modifier = Modifier.padding(10.dp)) {
+                Column(modifier = Modifier.padding(10.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                     Text(
-                        text = "Heap RAM: ${usedMb}MB / ${maxMb}MB · Sharpness: ${uiState.liveQuality.sharpnessScore.toInt()} · Luma: ${uiState.liveQuality.meanLuminance.toInt()}",
+                        text = "Heap: ${usedMb}MB / ${maxMb}MB · Sharpness: ${uiState.liveQuality.sharpnessScore.toInt()} · Depth: ${uiState.depthSourceLabel} (${uiState.midasAccelerator})",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary
                     )
                     Text(
-                        text = "Pose: (${"%.2f".format(pose.position.x)}, ${"%.2f".format(pose.position.y)}, ${"%.2f".format(pose.position.z)})m | YPR (${pose.yawDeg.toInt()}°, ${pose.pitchDeg.toInt()}°, ${pose.rollDeg.toInt()}°)",
+                        text = "Tracking: ${trackingStatus.label} (${pointCloudCount} ARCore pts) · Pose (${"%.2f".format(pose.position.x)}, ${"%.2f".format(pose.position.y)}, ${"%.2f".format(pose.position.z)})m | YPR (${pose.yawDeg.toInt()}°, ${pose.pitchDeg.toInt()}°, ${pose.rollDeg.toInt()}°)",
                         style = MaterialTheme.typography.labelSmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )

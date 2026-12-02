@@ -1,9 +1,5 @@
 package com.example.ui
 
-import android.net.Uri
-import androidx.activity.compose.rememberLauncherForActivityResult
-import androidx.activity.result.PickVisualMediaRequest
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -18,7 +14,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Camera
-import androidx.compose.material.icons.filled.Collections
+import androidx.compose.material.icons.filled.GpsFixed
+import androidx.compose.material.icons.filled.GpsOff
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Terminal
@@ -43,9 +40,11 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
+import com.example.capture.PoseTracker
+import com.example.model.ArTrackingStatus
 import com.example.model.CameraPose
-import com.example.model.CaptureMode
-import com.example.ui.components.CameraScannerView
+import com.example.ui.components.ArCoreCameraView
+import com.example.ui.components.ArCoreCapturedSample
 import com.example.viewmodel.ScannerUiState
 import kotlin.math.cos
 import kotlin.math.min
@@ -55,11 +54,15 @@ import kotlin.math.sin
 fun ObjectScanScreen(
     uiState: ScannerUiState,
     pose: CameraPose,
+    poseTracker: PoseTracker,
+    trackingStatus: ArTrackingStatus,
+    trackingDetail: String,
+    lowRamMode: Boolean,
     onLumaFrame: (ByteArray, Int, Int, Int) -> Unit,
-    onCapturePhoto: (android.graphics.Bitmap?) -> Unit,
+    onArCoreCapture: (ArCoreCapturedSample) -> Unit,
+    onCaptureRejected: (String) -> Unit,
     onToggleDomeLock: () -> Unit,
     onToggleSpecular: () -> Unit,
-    onGalleryPhotosPicked: (List<Uri>) -> Unit,
     onBuildObjectGlb: () -> Unit,
     onOpenDebugConsole: () -> Unit,
     modifier: Modifier = Modifier
@@ -67,27 +70,20 @@ fun ObjectScanScreen(
     val session = uiState.activeSession
     val domeLocked = session?.domeLocked == true
     val anchor = session?.domeAnchorPose
-    var cameraCaptureFn by remember { mutableStateOf<(() -> Unit)?>(null) }
-
-    // Zero-permission Android Photo Picker for Gallery Photo Object Scanning
-    val photoPickerLauncher = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.PickMultipleVisualMedia(maxItems = 8)
-    ) { uris ->
-        if (uris.isNotEmpty()) {
-            onGalleryPhotosPicked(uris)
-        }
-    }
+    var arCaptureFn by remember { mutableStateOf<(() -> Unit)?>(null) }
+    val isTracking = trackingStatus == ArTrackingStatus.TRACKING
 
     Box(modifier = modifier.fillMaxSize()) {
-        CameraScannerView(
-            useFrontCamera = false,
-            pose = pose,
+        ArCoreCameraView(
+            poseTracker = poseTracker,
+            lowRamMode = lowRamMode,
             modifier = Modifier.fillMaxSize(),
             onLumaFrame = onLumaFrame,
-            onImageCaptureReady = { fn -> cameraCaptureFn = fn },
-            onBitmapCaptured = { bmp -> onCapturePhoto(bmp) }
+            onCaptureReady = { fn -> arCaptureFn = fn },
+            onArCoreCapture = onArCoreCapture,
+            onCaptureRejected = onCaptureRejected
         ) {
-            // World-anchored 3D Bounding Scan Guide Dome
+            // World-anchored 3D Bounding Scan Guide Dome driven by ARCore pose
             Canvas(modifier = Modifier.fillMaxSize()) {
                 val deltaYaw = if (domeLocked && anchor != null) {
                     val d = (pose.yawDeg - anchor.yawDeg)
@@ -97,7 +93,6 @@ fun ObjectScanScreen(
                     pose.pitchDeg - anchor.pitchDeg
                 } else 0f
 
-                // Compensate dome screen projection so it stays anchored to physical target
                 val domeCenterX = (size.width * 0.5f - deltaYaw * 4.2f)
                     .coerceIn(size.width * 0.12f, size.width * 0.88f)
                 val domeCenterY = (size.height * 0.48f + deltaPitch * 4.2f)
@@ -107,7 +102,6 @@ fun ObjectScanScreen(
                 val frameCount = session?.frames?.size ?: 0
                 val domeColor = if (domeLocked) Color(0xFF34D399) else Color(0xFF22D3EE)
 
-                // Outer bounding ring + meridians
                 drawCircle(
                     color = domeColor.copy(alpha = 0.75f),
                     radius = radius,
@@ -130,7 +124,6 @@ fun ObjectScanScreen(
                     )
                 }
 
-                // Target anchor reticle
                 drawCircle(
                     color = domeColor,
                     radius = 7.dp.toPx(),
@@ -155,22 +148,37 @@ fun ObjectScanScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = "Object · جسم (GLB)",
                             style = MaterialTheme.typography.titleMedium,
                             color = MaterialTheme.colorScheme.onSurface
                         )
                         Text(
-                            text = if (domeLocked) "DOME ANCHOR LOCKED · ${session?.frames?.size ?: 0} angles"
-                            else "Free Target · Aim at object & lock dome",
+                            text = "Depth source: ${uiState.depthSourceLabel} · ${session?.frames?.size ?: 0} keyframes",
                             style = MaterialTheme.typography.labelSmall,
-                            color = if (domeLocked) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.primary
+                            color = MaterialTheme.colorScheme.primary
                         )
                     }
                     IconButton(onClick = onOpenDebugConsole) {
                         Icon(Icons.Default.Terminal, contentDescription = "Debug Console")
                     }
+                }
+
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Icon(
+                        imageVector = if (isTracking) Icons.Default.GpsFixed else Icons.Default.GpsOff,
+                        contentDescription = trackingStatus.label,
+                        tint = if (isTracking) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(Modifier.width(6.dp))
+                    Text(
+                        text = if (isTracking) "${trackingStatus.label} · ${if (domeLocked) "DOME LOCKED" else "Target Ready"}"
+                        else trackingDetail,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = if (isTracking) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.error
+                    )
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -214,53 +222,35 @@ fun ObjectScanScreen(
                 .align(Alignment.BottomCenter)
                 .padding(12.dp)
         ) {
-            Column(
-                modifier = Modifier.padding(12.dp),
-                verticalArrangement = Arrangement.spacedBy(8.dp)
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(12.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                Button(
+                    onClick = { arCaptureFn?.invoke() },
+                    enabled = isTracking,
+                    modifier = Modifier
+                        .weight(1.25f)
+                        .height(48.dp)
+                        .testTag("object_capture_button")
                 ) {
-                    Button(
-                        onClick = { cameraCaptureFn?.invoke() ?: onCapturePhoto(null) },
-                        modifier = Modifier
-                            .weight(1.2f)
-                            .height(48.dp)
-                            .testTag("object_capture_button")
-                    ) {
-                        Icon(Icons.Default.Camera, contentDescription = null)
-                        Spacer(Modifier.width(6.dp))
-                        Text("Capture Angle")
-                    }
-
-                    FilledTonalButton(
-                        onClick = onBuildObjectGlb,
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("build_object_glb_button")
-                    ) {
-                        Icon(Icons.Default.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Build GLB")
-                    }
+                    Icon(Icons.Default.Camera, contentDescription = null)
+                    Spacer(Modifier.width(6.dp))
+                    Text(if (isTracking) "Capture Angle" else "Tracking Paused")
                 }
 
                 FilledTonalButton(
-                    onClick = {
-                        photoPickerLauncher.launch(
-                            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-                        )
-                    },
+                    onClick = onBuildObjectGlb,
                     modifier = Modifier
-                        .fillMaxWidth()
+                        .weight(1f)
                         .height(48.dp)
-                        .testTag("gallery_object_scan_button")
+                        .testTag("build_object_glb_button")
                 ) {
-                    Icon(Icons.Default.Collections, contentDescription = null)
-                    Spacer(Modifier.width(8.dp))
-                    Text("Scan Object from Gallery Photos (Photo Picker)")
+                    Icon(Icons.Default.ViewInAr, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Build GLB")
                 }
             }
         }
