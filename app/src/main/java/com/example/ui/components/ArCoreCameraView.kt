@@ -145,7 +145,6 @@ fun ArCoreCameraView(
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        rendererHolder.onResume()
         onDispose {
             lifecycleOwner.lifecycle.removeObserver(observer)
             rendererHolder.onDestroy()
@@ -260,6 +259,10 @@ private class ArCoreRenderer(
     private val pendingCapture = AtomicBoolean(false)
     private var lastLumaMs = 0L
 
+    private val sessionLock = Any()
+    @Volatile
+    private var isResumed = false
+    @Volatile
     private var textureBound = false
 
     private val quadCoords: FloatBuffer = ByteBuffer.allocateDirect(4 * 2 * 4)
@@ -276,6 +279,9 @@ private class ArCoreRenderer(
 
     fun attachView(view: GLSurfaceView) {
         glSurfaceView = view
+        if (isResumed) {
+            view.onResume()
+        }
     }
 
     fun requestCapture() {
@@ -283,45 +289,55 @@ private class ArCoreRenderer(
     }
 
     fun onResume() {
+        if (isResumed) return
         try {
             val availability = ArCoreApk.getInstance().checkAvailability(context)
             if (availability.isUnsupported) {
                 onUnavailable("ARCore is unsupported on this device.")
                 return
             }
-            if (session == null) {
-                val created = Session(context)
-                val cfg = Config(created).apply {
-                    updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
-                    planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
-                    lightEstimationMode = Config.LightEstimationMode.DISABLED
-                    focusMode = Config.FocusMode.AUTO
+            synchronized(sessionLock) {
+                if (session == null) {
+                    val created = Session(context)
+                    val cfg = Config(created).apply {
+                        updateMode = Config.UpdateMode.LATEST_CAMERA_IMAGE
+                        planeFindingMode = Config.PlaneFindingMode.HORIZONTAL_AND_VERTICAL
+                        lightEstimationMode = Config.LightEstimationMode.DISABLED
+                        focusMode = Config.FocusMode.AUTO
+                    }
+                    created.configure(cfg)
+                    textureBound = false
+                    session = created
+                    displayChanged = true
                 }
-                created.configure(cfg)
-                textureBound = false
-                if (textureId >= 0) {
-                    created.setCameraTextureName(textureId)
-                    textureBound = true
-                }
-                session = created
-                displayChanged = true
+                session?.resume()
             }
-            session?.resume()
+            isResumed = true
             glSurfaceView?.onResume()
         } catch (t: Throwable) {
+            isResumed = false
             onUnavailable("ARCore unavailable: ${t.message ?: t::class.java.simpleName}")
         }
     }
 
     fun onPause() {
+        isResumed = false
         glSurfaceView?.onPause()
-        runCatching { session?.pause() }
+        synchronized(sessionLock) {
+            runCatching { session?.pause() }
+        }
     }
 
     fun onDestroy() {
-        runCatching { session?.close() }
-        session = null
-        textureBound = false
+        isResumed = false
+        glSurfaceView?.onPause()
+        synchronized(sessionLock) {
+            runCatching { session?.pause() }
+            runCatching { session?.close() }
+            session = null
+            textureBound = false
+            textureId = -1
+        }
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: EGLConfig?) {
@@ -339,10 +355,14 @@ private class ArCoreRenderer(
         texAttr = GLES20.glGetAttribLocation(program, "a_TexCoord")
         textureBound = false
 
-        session?.let { s ->
-            runCatching {
-                s.setCameraTextureName(textureId)
-                textureBound = true
+        synchronized(sessionLock) {
+            session?.let { s ->
+                if (textureId >= 0) {
+                    runCatching {
+                        s.setCameraTextureName(textureId)
+                        textureBound = true
+                    }
+                }
             }
         }
     }
@@ -356,26 +376,36 @@ private class ArCoreRenderer(
 
     override fun onDrawFrame(gl: GL10?) {
         GLES20.glClear(GLES20.GL_COLOR_BUFFER_BIT or GLES20.GL_DEPTH_BUFFER_BIT)
+        if (!isResumed) return
+
+        var needsTexTransform = false
+        val frame = synchronized(sessionLock) {
+            val activeSession = session ?: return
+            val displayRot = getDisplayRotation()
+            if (displayChanged) {
+                activeSession.setDisplayGeometry(displayRot, viewportW, viewportH)
+                displayChanged = false
+                needsTexTransform = true
+            }
+            if (!textureBound && textureId >= 0) {
+                runCatching {
+                    activeSession.setCameraTextureName(textureId)
+                    textureBound = true
+                }
+            }
+            if (!textureBound) return
+
+            try {
+                val f = activeSession.update()
+                poseTracker.updateFromArCoreFrame(activeSession, f)
+                f
+            } catch (_: Throwable) {
+                null
+            }
+        } ?: return
+
         val activeSession = session ?: return
-
         val displayRot = getDisplayRotation()
-        val needsTexTransform = displayChanged
-        if (displayChanged) {
-            activeSession.setDisplayGeometry(displayRot, viewportW, viewportH)
-            displayChanged = false
-        }
-        if (!textureBound && textureId >= 0) {
-            activeSession.setCameraTextureName(textureId)
-            textureBound = true
-        }
-
-        val frame = try {
-            activeSession.update()
-        } catch (_: Throwable) {
-            return
-        }
-
-        poseTracker.updateFromArCoreFrame(activeSession, frame)
 
         if (frame.hasDisplayGeometryChanged() || needsTexTransform) {
             quadCoords.position(0)
@@ -422,8 +452,12 @@ private class ArCoreRenderer(
             }
             val cwRot = computeSensorToDisplayRotation(activeSession, displayRot)
             val lowRam = lowRamModeProvider()
-            val outW = if (lowRam) 48 else 64
-            val outH = if (lowRam) 36 else 48
+            val dims = frame.camera.imageIntrinsics.imageDimensions
+            val longTarget = if (lowRam) 64 else 128
+            val maxDim = max(dims[0], dims[1]).coerceAtLeast(1)
+            val dimScale = longTarget.toFloat() / maxDim
+            val outW = (dims[0] * dimScale).roundToInt().coerceAtLeast(24)
+            val outH = (dims[1] * dimScale).roundToInt().coerceAtLeast(24)
             val rawIntr = poseTracker.extractScaledIntrinsics(frame, outW, outH)
             val alignedIntr = rotateIntrinsics(rawIntr, cwRot)
 

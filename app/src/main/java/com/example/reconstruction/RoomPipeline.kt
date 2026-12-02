@@ -41,7 +41,8 @@ data class PipelineProgress(
 data class RoomBuildOutput(
     val mesh: CanonicalMesh,
     val summary: MeshSummary,
-    val logs: List<String>
+    val logs: List<String>,
+    val rawPointCloud: List<FusedPoint> = emptyList()
 )
 
 /**
@@ -82,9 +83,9 @@ class RoomPipeline(
             val lowRamFallback = freeMb < 96L
             val maxKeyframes = if (lowRamFallback) 12 else 24
             val voxelSize = when {
-                lowRamFallback -> 0.10f
-                session.scanType == ScanType.OBJECT -> 0.025f
-                else -> 0.055f
+                lowRamFallback -> 0.08f
+                session.scanType == ScanType.OBJECT -> 0.02f
+                else -> 0.05f
             }
 
             // Stage 1: Frame & Pose Ingestion
@@ -109,8 +110,12 @@ class RoomPipeline(
                 coroutineContext.ensureActive()
                 val loadedDepth = sessionStore.loadDepthMap(session.sessionId, frame.depthFileName)
                 if (loadedDepth != null) {
-                    val downsampled = if (lowRamFallback && loadedDepth.width > 40) {
-                        downsampleDepthMap(loadedDepth, 32, 24)
+                    val downsampled = if (lowRamFallback && loadedDepth.width > 64) {
+                        downsampleDepthMap(
+                            loadedDepth,
+                            (loadedDepth.width / 2).coerceAtLeast(32),
+                            (loadedDepth.height / 2).coerceAtLeast(24)
+                        )
                     } else {
                         loadedDepth
                     }
@@ -181,7 +186,8 @@ class RoomPipeline(
                 alignment = alignment,
                 floorDetector = floorDetector,
                 applyCornerSafeSmoothing = true,
-                applyPlaneRegularization = session.scanType == ScanType.ROOM
+                applyPlaneRegularization = session.scanType == ScanType.ROOM,
+                cameraPositions = loadedPairs.map { it.first.position }
             )
             val mesh = builtResult.mesh
 
@@ -235,7 +241,12 @@ class RoomPipeline(
                 isRunning = false
             )
 
-            RoomBuildOutput(mesh = mesh, summary = summary, logs = logs)
+            RoomBuildOutput(
+                mesh = mesh,
+                summary = summary,
+                logs = logs,
+                rawPointCloud = fusionResult.rawPoints
+            )
         } catch (ce: CancellationException) {
             _progress.value = PipelineProgress(
                 stage = PipelineStage.CANCELLED,

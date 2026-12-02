@@ -276,6 +276,7 @@ class FloorPlaneDetector(
         alignment: FloorAndWallAlignmentResult,
         snapBlend: Float = 0.78f
     ) {
+        val margin = 0.25f
         val vCount = positions.size / 3
         for (i in 0 until vCount) {
             val x = positions[i * 3]
@@ -288,16 +289,26 @@ class FloorPlaneDetector(
                 pt = Vec3(pt.x, pt.y * (1f - snapBlend), pt.z)
             } else if (alignment.ceilingPlane != null) {
                 val cp = alignment.ceilingPlane
-                val dist = cp.normal.dot(pt) + cp.d
-                if (abs(dist) < floorDistanceThreshold) {
-                    pt -= cp.normal * (dist * snapBlend)
+                if (pt.x in (cp.minX - margin)..(cp.maxX + margin) &&
+                    pt.z in (cp.minZ - margin)..(cp.maxZ + margin)
+                ) {
+                    val dist = cp.normal.dot(pt) + cp.d
+                    if (abs(dist) < floorDistanceThreshold) {
+                        pt -= cp.normal * (dist * snapBlend)
+                    }
                 }
             }
 
-            // Wall planes snap
+            // Bounded wall planes snap
             var bestWall: PlaneModel? = null
             var bestDist = wallDistanceThreshold
             for (wall in alignment.wallPlanes) {
+                if (pt.x !in (wall.minX - margin)..(wall.maxX + margin) ||
+                    pt.y !in (wall.minY - margin)..(wall.maxY + margin) ||
+                    pt.z !in (wall.minZ - margin)..(wall.maxZ + margin)
+                ) {
+                    continue
+                }
                 val dist = abs(wall.normal.dot(pt) + wall.d)
                 if (dist < bestDist) {
                     bestDist = dist

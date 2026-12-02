@@ -18,8 +18,11 @@ import androidx.compose.material.icons.filled.Brush
 import androidx.compose.material.icons.filled.Cancel
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.Construction
+import androidx.compose.material.icons.filled.CropFree
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Grain
+import androidx.compose.material.icons.filled.NorthEast
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material3.AssistChip
@@ -64,6 +67,9 @@ fun ViewerRoomPanel(
     onSetRenderMode: (ViewportRenderMode) -> Unit,
     onToggleAiSmoothWall: () -> Unit,
     onToggleSculptBrush: () -> Unit,
+    onToggleDebugPointCloud: () -> Unit,
+    onToggleDebugNormals: () -> Unit,
+    onToggleDebugBoundsAxes: () -> Unit,
     onSculptTap: (Float, Float) -> Unit,
     onExport: (ExportFormat) -> Unit,
     onShareExport: () -> Unit,
@@ -145,6 +151,10 @@ fun ViewerRoomPanel(
             mesh = uiState.activeMesh,
             renderMode = uiState.renderMode,
             sculptBrushActive = uiState.sculptBrushActive,
+            pointCloud = uiState.activePointCloud,
+            showPointCloud = uiState.debugShowPointCloud,
+            showNormals = uiState.debugShowNormals,
+            showBoundsAxes = uiState.debugShowBoundsAxes,
             onSculptTap = onSculptTap,
             modifier = Modifier
                 .fillMaxWidth()
@@ -160,7 +170,7 @@ fun ViewerRoomPanel(
         ) {
             ViewportRenderMode.entries.forEach { mode ->
                 FilterChip(
-                    selected = uiState.renderMode == mode,
+                    selected = uiState.renderMode == mode && !uiState.debugShowPointCloud,
                     onClick = { onSetRenderMode(mode) },
                     label = { Text(mode.label) },
                     modifier = Modifier.testTag("render_mode_${mode.name.lowercase()}")
@@ -168,10 +178,35 @@ fun ViewerRoomPanel(
             }
         }
 
+        // Interactive Debug Viewport Overlays: Raw Point Cloud vs Mesh, Normal Vectors, Bounding Box & XYZ Scale
         Row(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            FilterChip(
+                selected = uiState.debugShowPointCloud,
+                onClick = onToggleDebugPointCloud,
+                leadingIcon = { Icon(Icons.Default.Grain, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text(if (uiState.debugShowPointCloud) "Point Cloud" else "Point Cloud / Mesh") },
+                modifier = Modifier.testTag("debug_point_cloud_chip")
+            )
+            FilterChip(
+                selected = uiState.debugShowNormals,
+                onClick = onToggleDebugNormals,
+                leadingIcon = { Icon(Icons.Default.NorthEast, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Normals") },
+                modifier = Modifier.testTag("debug_normals_chip")
+            )
+            FilterChip(
+                selected = uiState.debugShowBoundsAxes,
+                onClick = onToggleDebugBoundsAxes,
+                leadingIcon = { Icon(Icons.Default.CropFree, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                label = { Text("Bounds & XYZ") },
+                modifier = Modifier.testTag("debug_bounds_axes_chip")
+            )
             FilterChip(
                 selected = uiState.sculptBrushActive,
                 onClick = onToggleSculptBrush,

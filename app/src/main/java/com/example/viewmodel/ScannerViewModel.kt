@@ -35,6 +35,7 @@ import com.example.model.ScanType
 import com.example.model.ViewportRenderMode
 import com.example.reconstruction.DepthFuser
 import com.example.reconstruction.FaceRigEngine
+import com.example.reconstruction.FusedPoint
 import com.example.reconstruction.MeshBuilder
 import com.example.reconstruction.PipelineProgress
 import com.example.reconstruction.RoomPipeline
@@ -92,6 +93,10 @@ data class ScannerUiState(
     val renderMode: ViewportRenderMode = ViewportRenderMode.SHADED,
     val aiSmoothWallBoost: Boolean = false,
     val sculptBrushActive: Boolean = false,
+    val debugShowPointCloud: Boolean = false,
+    val debugShowNormals: Boolean = false,
+    val debugShowBoundsAxes: Boolean = false,
+    val activePointCloud: List<FusedPoint> = emptyList(),
     val faceBlendshapes: FaceBlendshapes = FaceBlendshapes(),
     val faceLandmarkSample: FaceLandmarkSample? = null,
     val lastFaceMeasurement: MediaPipeFaceMeasurement? = null,
@@ -238,6 +243,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                     coverageReport = qualityGuard.checkMultiViewCoverage(emptyList(), emptyMap()),
                     statusBanner = "Started new ${scanType.labelEn} scan session",
                     activeMesh = null,
+                    activePointCloud = emptyList(),
                     meshIntegrity = null,
                     detectedObjectBounds = null
                 )
@@ -253,6 +259,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update {
                 it.copy(
                     activeSession = loaded,
+                    activePointCloud = emptyList(),
                     coverageReport = qualityGuard.checkMultiViewCoverage(
                         loaded.frames,
                         loaded.multiViewGridCounts
@@ -573,6 +580,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
             _uiState.update {
                 it.copy(
                     activeMesh = rigResult.mesh,
+                    activePointCloud = emptyList(),
                     meshIntegrity = integrity,
                     detectedObjectBounds = DetectedObjectBounds(
                         label = "MediaPipe Face Landmark Mesh (normalized unit space, non-metric)",
@@ -631,6 +639,7 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
                         activeSession = updated,
                         savedSessions = sessionStore.loadAllSessions(),
                         activeMesh = output.mesh,
+                        activePointCloud = output.rawPointCloud,
                         meshIntegrity = output.mesh.validateIntegrity(),
                         detectedObjectBounds = objBounds,
                         statusBanner = "Built ${output.summary.triangleCount} tris · ${output.summary.framesUsed} frames · ${output.summary.holesFilled} holes filled"
@@ -650,11 +659,23 @@ class ScannerViewModel(application: Application) : AndroidViewModel(application)
     }
 
     fun setRenderMode(mode: ViewportRenderMode) {
-        _uiState.update { it.copy(renderMode = mode) }
+        _uiState.update { it.copy(renderMode = mode, debugShowPointCloud = false) }
     }
 
     fun toggleAiSmoothWallBoost() {
         _uiState.update { it.copy(aiSmoothWallBoost = !it.aiSmoothWallBoost) }
+    }
+
+    fun toggleDebugPointCloud() {
+        _uiState.update { it.copy(debugShowPointCloud = !it.debugShowPointCloud) }
+    }
+
+    fun toggleDebugNormals() {
+        _uiState.update { it.copy(debugShowNormals = !it.debugShowNormals) }
+    }
+
+    fun toggleDebugBoundsAxes() {
+        _uiState.update { it.copy(debugShowBoundsAxes = !it.debugShowBoundsAxes) }
     }
 
     fun toggleSculptBrush() {

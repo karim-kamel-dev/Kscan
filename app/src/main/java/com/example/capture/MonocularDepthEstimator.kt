@@ -84,22 +84,12 @@ class MonocularDepthEstimator(private val context: Context) : AutoCloseable {
         if (isLoaded) return
         val stagedFile = stageModelAsset()
         val env = sharedEnvironment
-        var loadedModel: CompiledModel? = null
-        var used = "GPU"
-        try {
-            loadedModel = CompiledModel.create(
-                stagedFile.path,
-                buildOptions(Accelerator.GPU),
-                env
-            )
-        } catch (_: LiteRtException) {
-            used = "CPU"
-            loadedModel = CompiledModel.create(
-                stagedFile.path,
-                buildOptions(Accelerator.CPU),
-                env
-            )
-        }
+        val used = "CPU (XNNPACK)"
+        val loadedModel = CompiledModel.create(
+            stagedFile.path,
+            buildOptions(Accelerator.CPU),
+            env
+        )
 
         try {
             inputs += loadedModel.createInputBuffers()

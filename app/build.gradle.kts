@@ -108,7 +108,7 @@ dependencies {
   implementation(libs.androidx.navigation.compose)
   implementation(libs.ar.core)
   implementation(libs.litert)
-  implementation(libs.litert.gpu)
+  // implementation(libs.litert.gpu)
   implementation(libs.mediapipe.tasks.vision)
   // implementation(libs.androidx.room.ktx)
   // implementation(libs.androidx.room.runtime)

@@ -3,6 +3,7 @@ package com.example
 import com.example.capture.HybridKeyframeFilter
 import com.example.capture.MediaPipeFaceMeasurement
 import com.example.capture.QualityGuard
+import com.example.capture.SpecularCleaner
 import com.example.exporters.CanonicalMesh
 import com.example.exporters.GlbExporter
 import com.example.exporters.ObjExporter
@@ -385,8 +386,49 @@ class ScannerPipelineTest {
             val output = RoomPipeline(store).runBuild(reloadedSession, smoothWallAiBoost = false)
             assertTrue(output.mesh.validateIntegrity().isValid)
             assertTrue(output.mesh.triangleCount > 100)
+            assertTrue(output.rawPointCloud.isNotEmpty())
 
-            val bounds = output.mesh.computeBounds()
+            // Verify Marching Cubes mesh has outward CCW winding and outward normals (not inside-out!)
+            val mesh = output.mesh
+            var outwardFaces = 0
+            var totalChecked = 0
+            for (t in 0 until mesh.triangleCount) {
+                val i0 = mesh.indices[t * 3]
+                val i1 = mesh.indices[t * 3 + 1]
+                val i2 = mesh.indices[t * 3 + 2]
+                val p0 = Vec3(mesh.positions[i0 * 3], mesh.positions[i0 * 3 + 1], mesh.positions[i0 * 3 + 2])
+                val p1 = Vec3(mesh.positions[i1 * 3], mesh.positions[i1 * 3 + 1], mesh.positions[i1 * 3 + 2])
+                val p2 = Vec3(mesh.positions[i2 * 3], mesh.positions[i2 * 3 + 1], mesh.positions[i2 * 3 + 2])
+                val faceN = (p1 - p0).cross(p2 - p0)
+                if (faceN.length() < 1e-7f) continue
+                val centroid = (p0 + p1 + p2) * (1f / 3f)
+                val outwardDir = centroid - boxCenter
+                totalChecked++
+                if (faceN.dot(outwardDir) > 0f) outwardFaces++
+            }
+            val outwardRatio = outwardFaces.toFloat() / totalChecked.coerceAtLeast(1)
+            assertTrue(
+                "Expected >= 95% outward CCW normals, got ${(outwardRatio * 100)}%",
+                outwardRatio >= 0.95f
+            )
+
+            // Verify STL export inherits outward normals
+            val stlBytes = StlExporter.serializeToBytes(mesh)
+            val stlBuf = ByteBuffer.wrap(stlBytes).order(ByteOrder.LITTLE_ENDIAN)
+            stlBuf.position(84)
+            var stlOutward = 0
+            for (t in 0 until mesh.triangleCount) {
+                val nx = stlBuf.float; val ny = stlBuf.float; val nz = stlBuf.float
+                val v0 = Vec3(stlBuf.float, stlBuf.float, stlBuf.float)
+                val v1 = Vec3(stlBuf.float, stlBuf.float, stlBuf.float)
+                val v2 = Vec3(stlBuf.float, stlBuf.float, stlBuf.float)
+                stlBuf.short
+                val centroid = (v0 + v1 + v2) * (1f / 3f)
+                if (Vec3(nx, ny, nz).dot(centroid - boxCenter) > 0f) stlOutward++
+            }
+            assertTrue("Expected exported STL normals to point outward", stlOutward.toFloat() / mesh.triangleCount >= 0.95f)
+
+            val bounds = mesh.computeBounds()
             val errW = abs(bounds.widthMeters - expectedW) / expectedW
             val errH = abs(bounds.heightMeters - expectedH) / expectedH
             val errD = abs(bounds.depthMeters - expectedD) / expectedD
@@ -406,6 +448,86 @@ class ScannerPipelineTest {
             )
         } finally {
             tempDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun `specular cleaner preserves calibrated intrinsics and retains glossy pixel confidence`() {
+        val w = 8
+        val h = 8
+        val depths = FloatArray(w * h) { 1.8f }
+        val conf = FloatArray(w * h) { 0.85f }
+        val colors = IntArray(w * h) { packArgb(80, 120, 160) }
+        // Glossy specular patch in center (high luma, low chroma)
+        colors[3 * w + 3] = packArgb(250, 248, 246)
+        colors[3 * w + 4] = packArgb(252, 252, 250)
+        val intr = CameraIntrinsics(width = w, height = h, fx = 140f, fy = 140f, cx = 3.5f, cy = 4.2f)
+        val input = DepthMap(
+            width = w,
+            height = h,
+            depthsMeters = depths,
+            confidence = conf,
+            colorRgb = colors,
+            intrinsics = intr,
+            scaleFactor = 1.73f,
+            shiftFactor = 0.19f,
+            arPointCorrespondences = 24
+        )
+        val (cleaned, count) = SpecularCleaner.cleanDepthMap(input)
+        assertEquals(2, count)
+        assertEquals(intr, cleaned.intrinsics)
+        assertEquals(1.73f, cleaned.scaleFactor, 1e-5f)
+        assertEquals(0.19f, cleaned.shiftFactor, 1e-5f)
+        assertEquals(24, cleaned.arPointCorrespondences)
+        assertTrue(cleaned.confidence[3 * w + 3] >= 0.25f)
+    }
+
+    @Test
+    fun `mesh builder flips inverted component triangles toward observing camera`() {
+        val positions = floatArrayOf(
+            0f, 0f, 0f,
+            1f, 0f, 0f,
+            0f, 1f, 0f
+        )
+        // Intentionally inverted CW winding facing -Z while camera is at +Z (0.3, 0.3, 2.0)
+        val indices = intArrayOf(0, 2, 1)
+        val builder = MeshBuilder()
+        builder.enforceCameraFacingWinding(positions, indices, listOf(Vec3(0.3f, 0.3f, 2.0f)))
+        val normals = builder.computeSmoothNormals(positions, indices)
+        assertTrue("Expected flipped winding to point +Z toward camera, got nz=${normals[2]}", normals[2] > 0.9f)
+    }
+
+    @Test
+    fun `mesh builder enforces consistent CCW half-edge winding and repairs inside-out mesh relative to camera center`() {
+        // Quad made of 2 shared-edge triangles where tri 0 is CW (-Z) and tri 1 is CCW (+Z)
+        // plus a third adjacent triangle also CW (-Z) so majority is inverted
+        val positions = floatArrayOf(
+            0f, 0f, 0f, // 0
+            1f, 0f, 0f, // 1
+            1f, 1f, 0f, // 2
+            0f, 1f, 0f, // 3
+            2f, 0f, 0f  // 4
+        )
+        val mixedIndices = intArrayOf(
+            0, 2, 1, // CW (-Z)
+            0, 2, 3, // CCW (+Z) -> inconsistent with tri 0 across shared edge (0,2)!
+            1, 2, 4  // CCW (+Z) -> wait: (1,2) in tri0 after flip is 2->1, in tri2 is 1->2
+        )
+        val rawMesh = CanonicalMesh(
+            name = "MixedWindingSheet",
+            positions = positions,
+            normals = FloatArray(positions.size),
+            colors = FloatArray(positions.size) { 0.8f },
+            uvs = FloatArray((positions.size / 3) * 2),
+            indices = mixedIndices
+        )
+        val builder = MeshBuilder()
+        val fixed = builder.postProcessMesh(rawMesh, cameraCenter = Vec3(0.8f, 0.4f, 2.5f))
+        assertTrue(fixed.validateIntegrity().isValid)
+        val faceNormals = builder.calculateFaceNormals(fixed.positions, fixed.indices)
+        for (t in 0 until fixed.triangleCount) {
+            val nz = faceNormals[t * 3 + 2]
+            assertTrue("Expected triangle $t to face +Z camera center after CCW pass, got nz=$nz", nz > 0.9f)
         }
     }
 

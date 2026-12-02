@@ -81,7 +81,7 @@ object SpecularCleaner {
                         outColors[idx] = packArgb(newR, newG, newB)
                         if (depthWeight > 0f) {
                             outDepths[idx] = depthSum / depthWeight
-                            outConf[idx] = (outConf[idx] * 0.72f).coerceAtLeast(0.25f)
+                            outConf[idx] = (outConf[idx] * 0.82f).coerceAtLeast(0.32f)
                         }
                     } else {
                         val scale = 205f / maxC.coerceAtLeast(1)
@@ -90,12 +90,22 @@ object SpecularCleaner {
                             (g * scale).toInt().coerceIn(0, 255),
                             (b * scale).toInt().coerceIn(0, 255)
                         )
-                        outConf[idx] = (outConf[idx] * 0.5f).coerceAtLeast(0.15f)
+                        outConf[idx] = (outConf[idx] * 0.65f).coerceAtLeast(0.28f)
                     }
                 }
             }
         }
 
-        return DepthMap(w, h, outDepths, outConf, outColors) to cleanedPixels
+        return DepthMap(
+            width = w,
+            height = h,
+            depthsMeters = outDepths,
+            confidence = outConf,
+            colorRgb = outColors,
+            intrinsics = input.intrinsics,
+            scaleFactor = input.scaleFactor,
+            shiftFactor = input.shiftFactor,
+            arPointCorrespondences = input.arPointCorrespondences
+        ) to cleanedPixels
     }
 }

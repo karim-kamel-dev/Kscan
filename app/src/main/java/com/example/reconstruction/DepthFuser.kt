@@ -42,6 +42,7 @@ data class TsdfVolume(
 
 data class DepthFusionResult(
     val points: List<FusedPoint>,
+    val rawPoints: List<FusedPoint> = emptyList(),
     val tsdfVolume: TsdfVolume?,
     val rawProjectedCount: Int,
     val maskedEdgeCount: Int,
@@ -52,12 +53,12 @@ data class DepthFusionResult(
  * Stage 2:
  * - Calibrates relative inverse depth from MiDaS small into metric depth using synchronized ARCore
  *   PointCloud & tracked Plane correspondences (skipping frames with insufficient ARCore points).
- * - Masks low-confidence and steep depth-discontinuity edge pixels.
- * - Integrates depth maps into a memory-bounded 3D TSDF voxel grid for Marching Cubes extraction.
+ * - Masks steep depth-discontinuity edge pixels while retaining valid surface confidence.
+ * - Integrates depth maps into a 3D TSDF voxel grid and runs k-NN Statistical Outlier Removal (SOR).
  */
 class DepthFuser(
-    private val minConfidence: Float = 0.22f,
-    private val edgeJumpThresholdMeters: Float = 0.45f,
+    private val minConfidence: Float = 0.15f,
+    private val edgeJumpThresholdMeters: Float = 0.48f,
     private val minDepthMeters: Float = 0.20f,
     private val maxDepthMeters: Float = 6.5f
 ) {
@@ -69,7 +70,7 @@ class DepthFuser(
         smoothWallDepthBoost: Boolean = false
     ): DepthFusionResult {
         if (frames.isEmpty()) {
-            return DepthFusionResult(emptyList(), null, 0, 0, 0)
+            return DepthFusionResult(emptyList(), emptyList(), null, 0, 0, 0)
         }
 
         // First pass: back-project valid depth pixels to determine tight world bounding box
@@ -117,10 +118,8 @@ class DepthFuser(
                         zCam
                     }
 
-                    // Camera space (+X right, +Y up, -Z forward)
-                    val xCam = ((x - intrinsics.cx) / intrinsics.fx) * effectiveZ
-                    val yCam = -((y - intrinsics.cy) / intrinsics.fy) * effectiveZ
-                    val pWorld = cameraToWorld(Vec3(xCam, yCam, -effectiveZ), pose)
+                    val pCam = unprojectPixelToCameraSpace(x.toFloat(), y.toFloat(), effectiveZ, intrinsics)
+                    val pWorld = cameraToWorld(pCam, pose)
 
                     rawProjected++
                     if (pWorld.x < minX) minX = pWorld.x
@@ -143,7 +142,7 @@ class DepthFuser(
         }
 
         if (projectedPoints.isEmpty() || !minX.isFinite()) {
-            return DepthFusionResult(emptyList(), null, rawProjected, maskedEdge, 0)
+            return DepthFusionResult(emptyList(), emptyList(), null, rawProjected, maskedEdge, 0)
         }
 
         // Pad bounds slightly for TSDF truncation margin and adapt voxel size to stay within mobile RAM cap
@@ -155,8 +154,8 @@ class DepthFuser(
         val spanY = (maxY - minY).coerceAtLeast(voxelSizeMeters * 4f)
         val spanZ = (maxZ - minZ).coerceAtLeast(voxelSizeMeters * 4f)
 
-        // Cap total voxels at ~190k so TSDF arrays stay well under ~3 MB on mobile RAM
-        val maxVoxels = 190_000.0
+        // Cap total voxels at ~260k so 0.02m object / 0.05m room grids fit cleanly in mobile RAM
+        val maxVoxels = 260_000.0
         val estimatedCount = (spanX / voxelSizeMeters) * (spanY / voxelSizeMeters) * (spanZ / voxelSizeMeters)
         val effVoxel = if (estimatedCount > maxVoxels) {
             val scaleUp = Math.cbrt(estimatedCount / maxVoxels).toFloat()
@@ -165,9 +164,9 @@ class DepthFuser(
             voxelSizeMeters
         }
 
-        val nx = (ceil(spanX / effVoxel).toInt() + 1).coerceIn(8, 128)
-        val ny = (ceil(spanY / effVoxel).toInt() + 1).coerceIn(8, 128)
-        val nz = (ceil(spanZ / effVoxel).toInt() + 1).coerceIn(8, 128)
+        val nx = (ceil(spanX / effVoxel).toInt() + 1).coerceIn(8, 160)
+        val ny = (ceil(spanY / effVoxel).toInt() + 1).coerceIn(8, 160)
+        val nz = (ceil(spanZ / effVoxel).toInt() + 1).coerceIn(8, 160)
         val totalVoxels = nx * ny * nz
         val truncDist = effVoxel * 1.6f
 
@@ -301,8 +300,9 @@ class DepthFuser(
             colors = colors
         )
 
-        // Extract fused zero-crossing surface points for RANSAC floor/wall/ceiling detection
+        // Extract fused zero-crossing surface points + voxel indices for SOR & RANSAC
         val surfacePoints = ArrayList<FusedPoint>(4096)
+        val surfaceVoxelIndices = ArrayList<Int>(4096)
         for (iz in 0 until nz - 1) {
             for (iy in 0 until ny - 1) {
                 for (ix in 0 until nx - 1) {
@@ -311,6 +311,7 @@ class DepthFuser(
                     if (w0 <= 0f) continue
                     val val0 = tsdf[idx]
                     if (abs(val0) <= 0.55f) {
+                        surfaceVoxelIndices.add(idx)
                         surfacePoints.add(
                             FusedPoint(
                                 position = Vec3(
@@ -328,50 +329,118 @@ class DepthFuser(
             }
         }
 
-        // Remove isolated sparse voxels (statistical outlier removal)
+        // True k-NN Statistical Outlier Removal (SOR) via 3D spatial hash
         val cleanPoints = ArrayList<FusedPoint>(surfacePoints.size)
         var removedOutliers = 0
-        if (surfacePoints.size < 40) {
+        if (surfacePoints.size < 30) {
             cleanPoints.addAll(projectedPoints)
         } else {
-            for (iz in 1 until nz - 1) {
-                for (iy in 1 until ny - 1) {
-                    for (ix in 1 until nx - 1) {
-                        val idx = volume.index(ix, iy, iz)
-                        val w0 = weights[idx]
-                        if (w0 <= 0f || abs(tsdf[idx]) > 0.55f) continue
-                        var neigh = 0
-                        for (dz in -1..1) {
-                            for (dy in -1..1) {
-                                for (dx in -1..1) {
-                                    if (dx == 0 && dy == 0 && dz == 0) continue
-                                    val nIdx = volume.index(ix + dx, iy + dy, iz + dz)
-                                    if (weights[nIdx] > 0f && abs(tsdf[nIdx]) <= 0.65f) neigh++
+            val cellSize = max(effVoxel * 3.5f, 0.08f)
+            val hashGrid = HashMap<Long, MutableList<Int>>(surfacePoints.size)
+            fun packCell(cx: Int, cy: Int, cz: Int): Long {
+                val x = (cx.toLong() and 0x1FFFFFL) shl 42
+                val y = (cy.toLong() and 0x1FFFFFL) shl 21
+                val z = (cz.toLong() and 0x1FFFFFL)
+                return x or y or z
+            }
+            for (i in surfacePoints.indices) {
+                val p = surfacePoints[i].position
+                val cx = floor(p.x / cellSize).toInt()
+                val cy = floor(p.y / cellSize).toInt()
+                val cz = floor(p.z / cellSize).toInt()
+                hashGrid.getOrPut(packCell(cx, cy, cz)) { ArrayList(4) }.add(i)
+            }
+
+            val kNeighbors = 6
+            val meanNeighborDists = FloatArray(surfacePoints.size) { Float.POSITIVE_INFINITY }
+            val topDists = FloatArray(kNeighbors)
+            var sumMean = 0.0
+            var validCount = 0
+
+            for (i in surfacePoints.indices) {
+                val p = surfacePoints[i].position
+                val cx = floor(p.x / cellSize).toInt()
+                val cy = floor(p.y / cellSize).toInt()
+                val cz = floor(p.z / cellSize).toInt()
+                var found = 0
+
+                for (dz in -1..1) {
+                    for (dy in -1..1) {
+                        for (dx in -1..1) {
+                            val bucket = hashGrid[packCell(cx + dx, cy + dy, cz + dz)] ?: continue
+                            for (j in bucket) {
+                                if (j == i) continue
+                                val q = surfacePoints[j].position
+                                val ddx = p.x - q.x
+                                val ddy = p.y - q.y
+                                val ddz = p.z - q.z
+                                val d = sqrt(ddx * ddx + ddy * ddy + ddz * ddz)
+                                if (found < kNeighbors) {
+                                    topDists[found++] = d
+                                } else {
+                                    var maxIdx = 0
+                                    for (m in 1 until kNeighbors) {
+                                        if (topDists[m] > topDists[maxIdx]) maxIdx = m
+                                    }
+                                    if (d < topDists[maxIdx]) topDists[maxIdx] = d
                                 }
                             }
                         }
-                        if (neigh >= 1) {
-                            cleanPoints.add(
-                                FusedPoint(
-                                    position = Vec3(minX + ix * effVoxel, minY + iy * effVoxel, minZ + iz * effVoxel),
-                                    color = colors[idx],
-                                    weight = w0,
-                                    confidence = min(1f, w0 / 2f)
-                                )
-                            )
-                        } else {
-                            // Clear isolated outlier voxel so Marching Cubes doesn't emit floating flecks
-                            tsdf[idx] = 1f
-                            weights[idx] = 0f
-                            removedOutliers++
-                        }
                     }
                 }
+
+                if (found >= 2) {
+                    var s = 0f
+                    for (m in 0 until found) s += topDists[m]
+                    val meanD = s / found
+                    meanNeighborDists[i] = meanD
+                    sumMean += meanD
+                    validCount++
+                }
+            }
+
+            val globalMean = if (validCount > 0) (sumMean / validCount).toFloat() else effVoxel * 2f
+            var varSum = 0.0
+            if (validCount > 1) {
+                for (i in meanNeighborDists.indices) {
+                    val md = meanNeighborDists[i]
+                    if (md.isFinite()) {
+                        val diff = md - globalMean
+                        varSum += diff * diff
+                    }
+                }
+            }
+            val stdDev = if (validCount > 1) sqrt((varSum / validCount).toFloat()) else effVoxel
+            // Preserve valid dense neighbors at <= 2.5 * effVoxel while pruning statistical phantom speckles
+            val distThreshold = max(globalMean + 1.6f * stdDev, effVoxel * 2.5f)
+
+            for (i in surfacePoints.indices) {
+                val md = meanNeighborDists[i]
+                if (md.isFinite() && md <= distThreshold) {
+                    cleanPoints.add(surfacePoints[i])
+                } else {
+                    val vIdx = surfaceVoxelIndices[i]
+                    tsdf[vIdx] = 1f
+                    weights[vIdx] = 0f
+                    removedOutliers++
+                }
+            }
+        }
+
+        // Subsample raw projected points safely for interactive Debug Viewport rendering
+        val maxPreviewRaw = 6000
+        val rawPreview = if (projectedPoints.size <= maxPreviewRaw) {
+            projectedPoints
+        } else {
+            val step = (projectedPoints.size / maxPreviewRaw).coerceAtLeast(2)
+            ArrayList<FusedPoint>(maxPreviewRaw).apply {
+                for (i in projectedPoints.indices step step) add(projectedPoints[i])
             }
         }
 
         return DepthFusionResult(
             points = cleanPoints,
+            rawPoints = rawPreview,
             tsdfVolume = volume,
             rawProjectedCount = rawProjected,
             maskedEdgeCount = maskedEdge,
@@ -420,9 +489,37 @@ class DepthFuser(
                 return null
             }
 
-            // Pass 1: Linear regression invZ = scale * rel + shift
-            val fit1 = fitLinearScaleShift(corrs.map { it.rel to it.invZ }) ?: return null
-            // Pass 2: Robust outlier rejection using median absolute residual
+            // Pass 1: Deterministic 2-point RANSAC to resist outlier ARCore feature points
+            var seedPairs = corrs.map { it.rel to it.invZ }
+            if (corrs.size >= 8) {
+                var bestInliers = emptyList<Corr>()
+                val step = max(1, corrs.size / 14)
+                for (i in corrs.indices step step) {
+                    val a = corrs[i]
+                    for (j in i + 1 until corrs.size step step) {
+                        val b = corrs[j]
+                        val dr = b.rel - a.rel
+                        if (abs(dr) < 1e-4f) continue
+                        val s = (b.invZ - a.invZ) / dr
+                        if (!s.isFinite() || s <= 1e-6f) continue
+                        val sh = a.invZ - s * a.rel
+                        val cand = corrs.filter { c ->
+                            val err = abs((s * c.rel + sh) - c.invZ)
+                            err <= max(0.06f, 0.14f * c.invZ)
+                        }
+                        if (cand.size > bestInliers.size) {
+                            bestInliers = cand
+                        }
+                    }
+                }
+                if (bestInliers.size >= MIN_AR_CORRESPONDENCES) {
+                    seedPairs = bestInliers.map { it.rel to it.invZ }
+                }
+            }
+
+            // Pass 2: Linear regression invZ = scale * rel + shift
+            val fit1 = fitLinearScaleShift(seedPairs) ?: return null
+            // Pass 3: MAD outlier rejection & OLS refinement
             val residuals = corrs.map { abs((fit1.first * it.rel + fit1.second) - it.invZ) }.sorted()
             val mad = residuals[residuals.size / 2].coerceAtLeast(0.03f)
             val inliers = corrs.filter { abs((fit1.first * it.rel + fit1.second) - it.invZ) <= mad * 2.2f }
@@ -485,6 +582,25 @@ class DepthFuser(
             val scale = (cov / varX).toFloat()
             val shift = (meanY - scale * meanX).toFloat()
             return scale to shift
+        }
+
+        /**
+         * Standard pinhole metric back-projection:
+         *   X = (u - cx) * depth / fx
+         *   Y = (v - cy) * depth / fy
+         *   Z = depth
+         * Mapped to right-handed Y-up camera space (X right, -Y up, -Z forward).
+         */
+        fun unprojectPixelToCameraSpace(
+            u: Float,
+            v: Float,
+            depthMeters: Float,
+            intrinsics: CameraIntrinsics
+        ): Vec3 {
+            val x = (u - intrinsics.cx) * depthMeters / intrinsics.fx.coerceAtLeast(1e-4f)
+            val y = (v - intrinsics.cy) * depthMeters / intrinsics.fy.coerceAtLeast(1e-4f)
+            val z = depthMeters
+            return Vec3(x, -y, -z)
         }
 
         fun cameraToWorld(pCam: Vec3, pose: CameraPose): Vec3 {

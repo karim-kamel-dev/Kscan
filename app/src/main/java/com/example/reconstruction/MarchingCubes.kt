@@ -158,8 +158,8 @@ object MarchingCubes {
                         val v1 = edgeVerts[triRow[t + 1]]
                         val v2 = edgeVerts[triRow[t + 2]]
                         if (v0 != v1 && v1 != v2 && v0 != v2) {
-                            // Emit outward winding toward +tsdf (camera-facing)
-                            indices.add(v0); indices.add(v2); indices.add(v1)
+                            // Standard CCW winding (v0, v1, v2) points outward from tsdf < 0 (solid) toward tsdf > 0 (camera)
+                            indices.add(v0); indices.add(v1); indices.add(v2)
                         }
                         t += 3
                     }
